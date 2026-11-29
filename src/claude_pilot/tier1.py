@@ -3474,6 +3474,10 @@ def _is_safe_sub_command(sub: str, cwd: str | None = None) -> bool:
         # excluded there, cpp#27); this is its own narrow, self-contained
         # closed-world predicate. See `_is_safe_sed_print_only` above.
         or _is_safe_sed_print_only(sub)
+        # cpp#324: `awk` read-only (range read, column sum), its own narrow
+        # closed-world predicate; awk stays out of SAFE_SHELL_COMMANDS
+        # (cpp#27). See `_is_safe_awk_read_only`.
+        or _is_safe_awk_read_only(sub)
         # cpp#207 (RATIFIED admission widening, Prime + Vincent 2026-09-26):
         # `bash <p>` / `sh <p>` / `./<p>` where `<p>` is a git-TRACKED,
         # worktree-relative script. `cwd` is None for every call site that
@@ -4852,6 +4856,79 @@ def _is_safe_sed_print_only(sub: str) -> bool:
     above (cpp#189/#190) for the full rationale and what stays denied.
     """
     return bool(_SAFE_SED_PRINT_RE.match(sub))
+
+
+# ── cpp#324: `awk` read-only (range reads, column sums) ───────────────────────
+#
+# Evidence (parking ticket mika#2983, comments 28, 56, 57): 147 refusals
+# `[policy:deny] Bash: awk` in 117 pilot sessions between 2026-09-17 and
+# 2026-11-05, none terminal. The two recurring shapes only READ:
+#   * a line or field range: `awk 'NR>=10 && NR<=40' f`,
+#     `awk -F: '$1>=10 && $1<=40' f`, often piped into `head`/`tail`/`grep`;
+#   * the added-lines count prescribed to pilots:
+#     `git diff --numstat … | awk '{a+=$1} END{print a}'`.
+#
+# This predicate does NOT reopen cpp#27: `awk` stays out of
+# `SAFE_SHELL_COMMANDS`, so `is_safe_shell_command("awk …")` and every cpp#27
+# regression test are untouched. Like `_is_safe_sed_print_only`, it is a
+# narrow, closed-world shape, checked per segment by `_is_safe_sub_command`
+# (the other segments of a pipeline still need their own tier1 predicate, so
+# `awk … | tee x` or `awk … > x` stay refused).
+#
+# Shell side (`_SAFE_AWK_READ_RE`):
+#   * options: only `-F <sep>` and `-v NAME=VALUE`, with literal values (a
+#     closed charset, or a single-quoted literal). `-f` (program file), `-e`,
+#     `-i`/`-l` (gawk include / extension load), `--…` long options and any
+#     other flag are refused;
+#   * the program is ONE single-quoted word, on one line (no double quote, so
+#     no shell expansion inside it; no newline, so no second command);
+#   * file operands share the sed charset but may not start with `-` (an
+#     operand-looking option) and may not contain `=` (an awk assignment).
+# Program side (`_awk_program_is_read_only`), lexical and fail-closed: any
+# doubt refuses. Refused anywhere in the program text:
+#   * `system`, `getline` (every form, not only `"cmd" | getline`), `fflush`,
+#     `ENVIRON` (the pilot environment carries tokens), `@` (gawk `@include`,
+#     `@load`, indirect calls);
+#   * any `|` other than the logical `||` (covers `print | "cmd"`,
+#     `"cmd" | getline`, the gawk coprocess `|&`);
+#   * any `>` AFTER the first `print`/`printf` keyword: `print > f` and
+#     `print >> f` write a file, and telling a comparison from a redirection
+#     inside a print statement needs a real awk parser. A comparison placed
+#     before the first print (`NR>=10 {print}`, `$1>5`) is admitted.
+_AWK_OPT_VALUE = r"(?:[A-Za-z0-9:,._/=+-]+|'[^'\n\r]+')"
+_SAFE_AWK_READ_RE = re.compile(
+    r"^\s*awk"
+    rf"(?:\s+(?:-F\s*{_AWK_OPT_VALUE}"
+    r"|-v\s*[A-Za-z_][A-Za-z0-9_]*=(?:[A-Za-z0-9:,._/+-]*|'[^'\n\r]*')))*"
+    r"\s+'(?P<prog>[^'\n\r]*)'"
+    r"(?:\s+[A-Za-z0-9_./][A-Za-z0-9_./-]*)*\s*$"
+)
+_AWK_FORBIDDEN_TOKENS = ("system", "getline", "fflush", "ENVIRON", "@")
+
+
+def _awk_program_is_read_only(prog: str) -> bool:
+    """True iff the awk program text can neither write nor run anything.
+
+    Lexical, fail-closed (see the cpp#324 comment above): a forbidden token
+    anywhere, a `|` that is not part of `||`, or a `>` after the first
+    `print`/`printf` refuses.
+    """
+    if any(tok in prog for tok in _AWK_FORBIDDEN_TOKENS):
+        return False
+    if "|" in prog.replace("||", ""):
+        return False
+    first_print = prog.find("print")
+    return not (first_print != -1 and ">" in prog[first_print:])
+
+
+def _is_safe_awk_read_only(sub: str) -> bool:
+    """True iff sub is `awk [-F SEP] [-v N=V]… '<read-only program>' [FILE…]`.
+
+    Closed-world shape (`_SAFE_AWK_READ_RE`) plus a fail-closed lexical check
+    of the program (`_awk_program_is_read_only`). See cpp#324 above.
+    """
+    m = _SAFE_AWK_READ_RE.match(sub)
+    return m is not None and _awk_program_is_read_only(m.group("prog"))
 
 
 def _is_safe_echo_literal(sub: str) -> bool:
