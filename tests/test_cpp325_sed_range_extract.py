@@ -291,5 +291,8 @@ def test_cpp325_exception_resolves_symlinks_before_matching(tmp_path: Path) -> N
         config=None, relay=False, verbose=False, cwd=str(wt2), policy_path=_BUNDLED
     )
     result = asyncio.run(handler("Bash", _bash(cmd), _mock_ctx()))
-    assert isinstance(result, PermissionResultDeny) and result.interrupt is True
+    # cpp#323 : la cible résout DANS le worktree, sur le plan de contrôle. Le
+    # refus reste entier (même raison cpp#42) ; il n'est plus terminal.
+    assert isinstance(result, PermissionResultDeny) and result.interrupt is False
+    assert _CP in result.message, result.message
     assert list((wt2 / ".git" / "hooks").iterdir()) == []

@@ -21,6 +21,7 @@ from claude_pilot.permissions import (
     _bash_allow_is_chain_safe,
     _denial_is_terminal,
     _destination_veto_reason,
+    _redirect_destination_veto_reason,
     _segment_write_kind,
     create_permission_handler,
 )
@@ -791,7 +792,10 @@ def test_cpp151_control_plane_write_still_denied(tmp_path: Path) -> None:
         handler("Bash", _bash('cp "payload grep x" .git/hooks/post-checkout'), _mock_ctx())
     )
     assert isinstance(result, PermissionResultDeny)
-    assert result.interrupt is True
+    assert "(cpp#42 denylist)" in result.message
+    # cpp#323: the destination is contained in the worktree, so the refusal is
+    # survivable. The shadowing attack this test names is still refused.
+    assert result.interrupt is False
 
 
 def test_cpp151_tier3_dangerous_still_denied(tmp_path: Path) -> None:
@@ -1431,7 +1435,17 @@ def test_dest_validator_handler_denies_with_interrupt(tmp_path: Path) -> None:
         handler("Bash", _bash("git show e95a9d8f:payload > .git/hooks/post-checkout"), _mock_ctx())
     )
     assert isinstance(result, PermissionResultDeny)
-    assert result.interrupt is True
+    # cpp#323: a contained control-plane destination is refused, survivably.
+    assert result.interrupt is False
+    # A destination escaping the worktree through the `esc` symlink keeps the
+    # interrupt (cpp#38), alone and next to a control-plane one.
+    for cmd in (
+        "git show e95a9d8f:payload > esc/x",
+        "git show e95a9d8f:payload > .git/hooks/post-checkout; git show e95a9d8f:p > esc/x",
+    ):
+        escaping = asyncio.run(handler("Bash", _bash(cmd), _mock_ctx()))
+        assert isinstance(escaping, PermissionResultDeny), cmd
+        assert escaping.interrupt is True, cmd
 
 
 def test_dest_validator_handler_allows_legit_in_worktree(tmp_path: Path) -> None:
@@ -1560,8 +1574,9 @@ def test_dest_validator_shadow_rule_and_quoted_dest_denied(cmd: str, tmp_path: P
 
 
 def test_dest_validator_shadow_bypass_blocked_through_handler(tmp_path: Path) -> None:
-    # End-to-end through the production handler: the shadowed write must DENY with
-    # interrupt=True, not slip through as an allow.
+    # End-to-end through the production handler: the shadowed write must DENY,
+    # not slip through as an allow. cpp#323: the destination is contained in the
+    # worktree, so the deny is survivable (interrupt=False).
     worktree = tmp_path / "wt"
     (worktree / ".git" / "hooks").mkdir(parents=True)
     handler = create_permission_handler(
@@ -1571,7 +1586,8 @@ def test_dest_validator_shadow_bypass_blocked_through_handler(tmp_path: Path) ->
         handler("Bash", _bash('cp "payload grep x" .git/hooks/post-checkout'), _mock_ctx())
     )
     assert isinstance(result, PermissionResultDeny)
-    assert result.interrupt is True
+    assert "(cpp#42 denylist)" in result.message
+    assert result.interrupt is False
 
 
 def test_dest_validator_fail_closed_on_unparseable_destination(tmp_path: Path) -> None:
@@ -1962,7 +1978,7 @@ def test_cpp154_genuine_danger_stays_terminal_beside_a_contained_redirect(
     assert _denial_is_terminal("Bash", _bash("cp a.txt esc/b.txt"), cwd) is True
 
 
-def test_cpp154_redirect_onto_the_control_plane_stays_terminal(
+def test_cpp154_redirect_onto_the_control_plane_is_survivable_since_cpp323(
     tmp_path: Path,
 ) -> None:
     """AC2, the half the lexical test structurally cannot see.
@@ -1977,6 +1993,11 @@ def test_cpp154_redirect_onto_the_control_plane_stays_terminal(
     Every pre-existing cpp#42 control-plane test uses `git show … > …`, which
     `_segment_write_kind` classifies and which therefore structurally could not
     detect this class. That is why it had no coverage until now.
+
+    cpp#323 then moved the frontier on purpose: a control-plane target
+    CONTAINED in the worktree stays refused but is survivable. The veto still
+    sees these targets (the refusal side is unchanged); one escaping target
+    next to them still makes the whole command terminal.
     """
     cwd = _make_worktree(tmp_path)
     for cmd in (
@@ -1987,7 +2008,12 @@ def test_cpp154_redirect_onto_the_control_plane_stays_terminal(
         "echo x > skills/bundled/x.md",
         "echo x > .mika/config.toml",
     ):
-        assert _denial_is_terminal("Bash", _bash(cmd), cwd) is True, cmd
+        assert _redirect_destination_veto_reason(cmd, cwd) is not None, cmd
+        assert _denial_is_terminal("Bash", _bash(cmd), cwd) is False, cmd
+        assert (
+            _denial_is_terminal("Bash", _bash(f"{cmd}; echo y > esc/passwd"), cwd)
+            is True
+        ), cmd
 
     # Boundary control: `.gitignore` is NOT the control plane (the char after
     # `.git` is `i`, not `/` or end) — it is an ordinary working file.
@@ -2049,9 +2075,17 @@ def test_cpp154_mixed_contained_and_uncontained_redirects_stay_terminal(
         )
         is True
     )
+    # cpp#323: both targets contained (one on the control plane) is survivable;
+    # a control-plane target next to an escaping one is not.
     assert (
         _denial_is_terminal(
             "Bash", _bash("echo a > notes.txt && echo b > .git/config"), cwd
+        )
+        is False
+    )
+    assert (
+        _denial_is_terminal(
+            "Bash", _bash("echo a > .git/config && echo b > esc/passwd"), cwd
         )
         is True
     )
