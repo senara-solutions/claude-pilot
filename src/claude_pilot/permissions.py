@@ -36,10 +36,12 @@ from .policy import Policy, evaluate, load_policy
 from .tier1 import (
     _GIT_MERGE_BASE_SUBSTITUTIONS,
     _blank_heredoc_bodies,
+    _command_creates_link,
     _is_ce_scratch_variable_ref,
     _is_contained_redirect_target,
     _is_lexically_disqualified_redirect_target,
     _is_mktemp_scratch_redirect_target,
+    _is_safe_sub_command,
     _is_transitive_ce_scratch_mkdir_target,
     _is_transitive_ce_scratch_redirect_target,
     _is_transitive_ce_scratch_sink_target,
@@ -996,8 +998,11 @@ def _denial_is_terminal(tool_name: str, tool_input: dict[str, Any], cwd: str) ->
     is contained in the worktree and on the control plane (cpp#42 list) returns
     ``False``: the write stays refused, with its unchanged message, and the
     session goes on, spending the cpp#151 resume budget like any survivable
-    refusal. One escaping or unprovable destination anywhere in the command
-    keeps it ``True``. The verdict is taken over every write segment by
+    refusal. One escaping or unprovable vetoed destination anywhere in the
+    command keeps it ``True``, and so does a segment the walks cannot vouch
+    for: a link creator, a ``cd``, a ``mv`` source not proven contained, or a
+    writer they do not model (``tee``, ``touch``, ``install``…) that tier1 does
+    not read as safe. The verdict is taken over every segment by
     ``_dest_veto_is_contained_control_plane_only``, never on the text of the
     veto reason, which names only the FIRST vetoed destination. The
     destructive verbs of rule (a) (``rm -rf .claude``, ``chmod -R … .git``)
@@ -1099,6 +1104,15 @@ def _denial_is_terminal(tool_name: str, tool_input: dict[str, Any], cwd: str) ->
     # leading word (unaffected by `<`/`>` masking); a real UNQUOTED outer
     # redirect (`> /etc/passwd`) is TOP-level and is never masked.
     # cpp#241: quoted heredoc bodies are masked too; see `_lethality_veto_command`.
+    return _lethality_destination_verdict(command, cwd) == "terminal"
+
+
+def _lethality_destination_verdict(command: str, cwd: str) -> str:
+    """The destination half of ``_denial_is_terminal``'s verdict, once:
+    ``"none"`` (no lethality veto), ``"control_plane_only"`` (a veto spared by
+    cpp#323: survivable) or ``"terminal"``. ``_denial_is_terminal`` reads it
+    after its verb check; ``_is_cpp323_survivable_veto`` reads the middle value
+    to keep the refusal text identical to ``main``."""
     veto_command = _lethality_veto_command(command)
     # cpp#201: `for_lethality=True` narrows exactly one case — a redirect
     # target rooted at a variable the SAME command assigns from `mktemp`'s
@@ -1123,17 +1137,17 @@ def _denial_is_terminal(tool_name: str, tool_input: dict[str, Any], cwd: str) ->
         _redirect_destination_veto_reason(veto_command, cwd) is None
         and _destination_veto_reason(veto_command, cwd, for_lethality=True) is None
     ):
-        return False
-    return not _dest_veto_is_contained_control_plane_only(
-        veto_command, cwd, for_lethality=True
-    )
+        return "none"
+    if _dest_veto_is_contained_control_plane_only(veto_command, cwd, for_lethality=True):
+        return "control_plane_only"
+    return "terminal"
 
 
 def _lethality_veto_command(command: str) -> str:
     """The command text the lethality vetoes read (cpp#236, cpp#241): quoted,
     substituted and quoted-heredoc-body ``<``/``>`` masked out. Factored out of
     ``_denial_is_terminal`` unchanged, so ``_is_cpp323_survivable_veto`` reads
-    exactly the same text."""
+    exactly the same text as ``_denial_is_terminal``."""
     veto_command = (
         _mask_lethality_redirect_chars(command)
         if _needs_lethality_redirect_mask(command)
@@ -1159,15 +1173,7 @@ def _is_cpp323_survivable_veto(command: str, cwd: str) -> bool:
     sent to the model identical to ``main``: before cpp#323 such a refusal was
     terminal and carried ``pd.reason``, so the cpp#201 message override (which
     fires only for a survivable destination veto) must not pick it up."""
-    veto_command = _lethality_veto_command(command)
-    if (
-        _redirect_destination_veto_reason(veto_command, cwd) is None
-        and _destination_veto_reason(veto_command, cwd, for_lethality=True) is None
-    ):
-        return False
-    return _dest_veto_is_contained_control_plane_only(
-        veto_command, cwd, for_lethality=True
-    )
+    return _lethality_destination_verdict(command, cwd) == "control_plane_only"
 
 
 # ── Destination validation for write-capable structural rules (cpp#38, cpp#42) ─
@@ -2475,9 +2481,30 @@ def _dest_veto_is_contained_control_plane_only(
       symlink (``is_within_project`` resolves), or an unresolvable ``cwd``;
     * a destination rooted at an unresolved ``$`` or ``~``, or one that cannot
       be parsed (the walks return a reason for both);
-    * a ``mv`` whose SOURCE escapes (``_mv_has_escaping_source``, cpp#280): a
-      ``mv`` deletes its source, so ``mv /etc/passwd skills/bundled/x`` writes
-      outside the worktree although its destination is contained;
+    * a ``mv`` whose SOURCE is not proven contained: a ``mv`` deletes its
+      source, so ``mv /etc/passwd skills/bundled/x`` and ``mv esc/passwd
+      skills/bundled/x`` (``esc`` a symlink out) write outside the worktree
+      although their destination is contained. The lexical
+      ``_mv_has_escaping_source`` (cpp#280) is not enough here: it reads a
+      clean relative source as contained without resolving it. So each source
+      must parse, carry no ``$``/``~`` root, and have a parent directory that
+      RESOLVES inside the worktree (``mv`` moves the last component itself,
+      without following it);
+    * a command that creates a link anywhere (``ln``, ``link``, ``cp -s``,
+      ``tier1._command_creates_link``, the cpp#273 guard): the resolution
+      above is done before the command runs, so ``ln -s /etc .claude/l && cp
+      b .claude/l/y`` would read as contained;
+    * a ``cd``, ``pushd`` or ``popd`` segment: every relative destination above
+      is resolved against the worktree, which a change of directory voids;
+    * any other segment that is neither a write the walks model
+      (``_segment_write_kind``, or a sed ``w``) nor a segment tier1 itself
+      reads as safe (``_is_safe_sub_command``). The walks see only the writes
+      they model; ``cp a .claude/x; tee /etc/x < f`` would otherwise be spared
+      on the strength of its first segment while its second writes outside.
+      An unmodelled writer ALONE is non-terminal on ``main`` and stays so
+      (the residual gap named in the doctrine block above
+      ``_denial_is_terminal``); next to a control-plane write it keeps the
+      refusal terminal, as before cpp#323;
     * a non-string or empty command.
 
     ``for_lethality`` and ``rule_id`` are passed through so the walks are the
@@ -2486,6 +2513,10 @@ def _dest_veto_is_contained_control_plane_only(
     admission path.
     """
     if not isinstance(command, str) or not command:
+        return False
+    if _command_creates_link(command):
+        return False
+    if not _segments_are_modelled_or_read_only(command, cwd):
         return False
     if (
         _destination_veto_reason(
@@ -2504,8 +2535,53 @@ def _dest_veto_is_contained_control_plane_only(
         return False
     return not any(
         _mv_has_escaping_source(command, seg, cwd)
+        or not _mv_sources_resolve_inside(seg, cwd)
         for seg in _split_compound_command(command)
     )
+
+
+_CPP323_DIR_CHANGE_VERBS = frozenset({"cd", "pushd", "popd"})
+
+
+def _segments_are_modelled_or_read_only(command: str, cwd: str) -> bool:
+    """cpp#323: every segment is a write the veto walks model, or one tier1
+    reads as safe, and none changes directory. Heredoc bodies are blanked first
+    (data, never commands). See ``_dest_veto_is_contained_control_plane_only``."""
+    text = _blank_heredoc_bodies(command) if "<<" in command else command
+    for seg in _split_compound_command(text):
+        stripped = seg.strip()
+        if not stripped:
+            continue
+        head = _LEADING_CMD_RE.match(stripped)
+        if head is not None and head.group(1) in _CPP323_DIR_CHANGE_VERBS:
+            return False
+        if _segment_write_kind(stripped) is not None:
+            continue
+        if sed_write_destinations(stripped):
+            continue
+        if not _is_safe_sub_command(stripped, cwd):
+            return False
+    return True
+
+
+def _mv_sources_resolve_inside(seg: str, cwd: str) -> bool:
+    """cpp#323: ``True`` unless ``seg`` is a ``mv`` with a source that does not
+    parse, is rooted at ``$``/``~``, or whose parent directory resolves outside
+    the worktree. Non-``mv`` segments are ``True``. Resolution here only ever
+    WITHHOLDS the cpp#323 benefit."""
+    head = _LEADING_CMD_RE.match(seg)
+    if head is None or head.group(1) != "mv":
+        return True
+    sources = _extract_cp_mv_sources(seg)
+    if not sources:
+        return False
+    for src in sources:
+        if src.startswith(("$", "~")):
+            return False
+        parent = str(Path(src).parent) or "."
+        if not is_within_project(parent, cwd):
+            return False
+    return True
 
 
 def _fire_notify(tool_name: str, detail: str, reason: str) -> None:

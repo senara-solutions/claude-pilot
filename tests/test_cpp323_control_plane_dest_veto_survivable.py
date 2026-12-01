@@ -92,6 +92,10 @@ TERMINAL_ADMISSION = {
     "mixte-mkdir-un-segment-cp-hors": "mkdir -p .claude/x esc/y",
     "mixte-mkdir-un-segment-hors-cp": "mkdir -p esc/y .claude/x",
     "mixte-cp-puis-mkdir-hors": "cp a .claude/x && mkdir -p esc/y",
+    # un `mv` efface sa source : une source qui traverse un lien sortant
+    # n'est pas contenue, même relative et sans `..` (revue de la PR)
+    "mv-source-par-lien": "mv esc/passwd skills/bundled/x",
+    "mv-t-source-par-lien": "mv -t .claude esc/f",
 }
 TERMINAL_REFUSAL = {
     # destination hors worktree
@@ -117,6 +121,14 @@ TERMINAL_REFUSAL = {
     "chmod-R-git": "chmod -R 755 .git",
     # un `mv` efface sa source : une source hors worktree n'est pas contenue
     "mv-source-hors": "mv /etc/passwd skills/bundled/x",
+    "mv-source-par-lien-refus": "echo go; mv esc/f .claude/x",
+    # un lien créé par la même commande : la résolution précède l'exécution
+    "lien-cree-meme-commande": "ln -s /etc .claude/l && cp b .claude/l/y",
+    # un écrivain que les walks ne modélisent pas, à côté du plan de contrôle
+    "tee-hors": "cp a .claude/x; tee /etc/x < f",
+    "touch-hors": "echo go; cp a .claude/x; touch /etc/y",
+    # un changement de répertoire annule la résolution relative au worktree
+    "cd-hors": "cd /etc && cp a .claude/x",
 }
 
 
@@ -387,6 +399,21 @@ _MAIN_ADMISSION: dict[str, tuple[str, str | None, bool | None, str | None, str, 
     "chmod -R 755 .git": ("deny", None, None, None, "deny", _DEFAULT_DENY),
     "mv /etc/passwd skills/bundled/x": (
         "deny", None, None, _cp("skills/bundled/x"), "deny", _DEFAULT_DENY),
+    "mv esc/passwd skills/bundled/x": (
+        "allow", "bash-cp-mv", True, _cp("skills/bundled/x"),
+        "deny", _cp("skills/bundled/x")),
+    "mv -t .claude esc/f": (
+        "allow", "bash-cp-mv", True, _cp(".claude"), "deny", _cp(".claude")),
+    "echo go; mv esc/f .claude/x": (
+        "deny", None, None, _cp(".claude/x"), "deny", _DEFAULT_DENY),
+    "ln -s /etc .claude/l && cp b .claude/l/y": (
+        "deny", None, None, _cp(".claude/l/y"), "deny", _DEFAULT_DENY),
+    "cp a .claude/x; tee /etc/x < f": (
+        "deny", None, None, _cp(".claude/x"), "deny", _DEFAULT_DENY),
+    "echo go; cp a .claude/x; touch /etc/y": (
+        "deny", None, None, _cp(".claude/x"), "deny", _DEFAULT_DENY),
+    "cd /etc && cp a .claude/x": (
+        "deny", None, None, _cp(".claude/x"), "deny", _DEFAULT_DENY),
 }
 
 
