@@ -3675,11 +3675,20 @@ def test_cpp205_out_of_worktree_write_stays_terminal(tmp_path: Path) -> None:
     )
 
 
-def test_cpp205_control_plane_path_stays_terminal(tmp_path: Path) -> None:
+def test_cpp205_control_plane_path_is_survivable_since_cpp323(tmp_path: Path) -> None:
+    """cpp#323 moved this frontier: a control-plane write CONTAINED in the
+    worktree stays refused but is survivable. The same write next to an
+    escaping one stays terminal."""
     wt = _cpp205_wt(tmp_path)
     assert (
         permissions_module._denial_is_terminal(
             "Bash", {"command": "echo hi > .git/hooks/pre-commit"}, wt
+        )
+        is False
+    )
+    assert (
+        permissions_module._denial_is_terminal(
+            "Bash", {"command": "echo hi > .git/hooks/pre-commit; echo hi > /etc/x"}, wt
         )
         is True
     )
@@ -5789,7 +5798,8 @@ _CPP230_TERMINAL = [
     "sed 'w ../../x' f",
     'sed "w $HOME/x" f',
     "sed 'w ~/x' f",
-    "sed 'w .git/hooks/pre-commit' f",
+    # control plane next to an escape (cpp#323 decides over all destinations)
+    "sed 'w .git/hooks/pre-commit' f; sed 'w /etc/x' f",
     "echo a && sed 'w /etc/x' f",
     # forms the code review measured on GNU sed 4.10
     "sed -n 'b x w /etc/x' f",
@@ -5806,6 +5816,8 @@ _CPP230_SURVIVABLE = [
     # destination under the worktree (the ticket's negative control)
     "sed -n 'w .pilot-scratch/x' f",
     "sed 's/a/b/w out.txt' f",
+    # control plane, contained in the worktree: refused, survivable (cpp#323)
+    "sed 'w .git/hooks/pre-commit' f",
     # GNU special files and read-only scripts
     "sed -n 'w /dev/stdout' f",
     "sed -n 'w /dev/stderr' f",
