@@ -181,11 +181,17 @@ _FD_DEVNULL_RE = re.compile(r"\b\d+>/dev/null(?![/\w.])")
 # xargs`). cpp#234 WIDENED anchor (backtick / keywords / exec-prefixes) so a real
 # `eval` behind `sudo`/`env`/`` ` ``/`then` stays flagged. The `env` prefix only
 # matches `env … eval`, never `env VAR= cargo` (a different rule refuses that).
+# cpp#240 adds the positions #239 still missed: `if|while|until`, a group-opening
+# `{` (only when followed by a blank and not glued to a word or `$`, so `${eval}`
+# stays out), the `builtin` prefix, a repeatable `NAME=val` assignment prefix
+# (quoted values included), and `\eval`. The value's three branches are disjoint,
+# so a long or unclosed value backtracks linearly.
 _EVAL_COMMAND_POSITION_RE: re.Pattern[str] = re.compile(
-    r"(?:^|[|&;\n(`]|(?:\b(?:then|do|else|elif)|!)\s+)"
+    r"(?:^|[|&;\n(`]|(?:\b(?:then|do|else|elif|if|while|until)|!|(?<![\w$])\{)\s+)"
     r"\s*"
-    r"(?:(?:sudo|env|exec|command|nohup|time|xargs)(?:\s+-\S+)*\s+)*"
-    r"eval\s"
+    r"(?:(?:(?:sudo|env|exec|command|nohup|time|xargs|builtin)(?:\s+-\S+)*"
+    r"|[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\s\"'])*)\s+)*"
+    r"\\?eval\s"
 )
 
 
@@ -576,7 +582,7 @@ _BARE_WORD = (
 )
 _TERMINAL_FORM_EXEMPTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (_CARGO_PUBLISH_PATTERN, f"release to crates.io: {_NOT_DEV_WORK}"),
-    (_GH_LABEL_MUTATE_PATTERN, f"repo label admin (adding a label is `gh issue edit`): {_NOT_DEV_WORK}"),
+    (_GH_LABEL_MUTATE_PATTERN, f"repo label admin: {_NOT_DEV_WORK}"),
     (_CHMOD_R_PATTERN, f"recursive permission change, system administration: {_NOT_DEV_WORK}"),
     (_CHOWN_R_PATTERN, f"recursive ownership change, system administration: {_NOT_DEV_WORK}"),
     (_DD_PATTERN, f"raw block-device copy; {_BARE_WORD}"),
@@ -2705,6 +2711,16 @@ auto-approved native tool, which accomplishes the same goal:
 Prefer Read, Write, Edit, Grep, and Glob over their shell equivalents: they are
 auto-approved and never halt the session.
 
+## Local gates — run them only in their admitted form
+
+- verify-pipeline: run `bash scripts/verify-pipeline.sh [base]`
+  (`./scripts/verify-pipeline.sh [base]` works too). The bare
+  `scripts/verify-pipeline.sh` and any `NAME=value` environment prefix
+  (e.g. `PLAN_FILE=…`) are DENIED; the script finds the plan in the diff itself.
+- verify-bundled-skills: run `make verify-bundled-skills` with nothing after
+  the target, or `cargo run -q --bin verify-bundled-skills`. A suffix after the
+  make target (e.g. `2>&1`) is DENIED.
+
 ## Tools that are no-ops in headless mode — never call them
 
 You are running headlessly via the Claude Agent SDK. There is NO interactive
@@ -3458,6 +3474,10 @@ def _is_safe_sub_command(sub: str, cwd: str | None = None) -> bool:
         # excluded there, cpp#27); this is its own narrow, self-contained
         # closed-world predicate. See `_is_safe_sed_print_only` above.
         or _is_safe_sed_print_only(sub)
+        # cpp#324: `awk` read-only (range read, column sum), its own narrow
+        # closed-world predicate; awk stays out of SAFE_SHELL_COMMANDS
+        # (cpp#27). See `_is_safe_awk_read_only`.
+        or _is_safe_awk_read_only(sub)
         # cpp#207 (RATIFIED admission widening, Prime + Vincent 2026-09-26):
         # `bash <p>` / `sh <p>` / `./<p>` where `<p>` is a git-TRACKED,
         # worktree-relative script. `cwd` is None for every call site that
@@ -4838,6 +4858,79 @@ def _is_safe_sed_print_only(sub: str) -> bool:
     return bool(_SAFE_SED_PRINT_RE.match(sub))
 
 
+# ── cpp#324: `awk` read-only (range reads, column sums) ───────────────────────
+#
+# Evidence (parking ticket mika#2983, comments 28, 56, 57): 147 refusals
+# `[policy:deny] Bash: awk` in 117 pilot sessions between 2026-09-17 and
+# 2026-11-05, none terminal. The two recurring shapes only READ:
+#   * a line or field range: `awk 'NR>=10 && NR<=40' f`,
+#     `awk -F: '$1>=10 && $1<=40' f`, often piped into `head`/`tail`/`grep`;
+#   * the added-lines count prescribed to pilots:
+#     `git diff --numstat … | awk '{a+=$1} END{print a}'`.
+#
+# This predicate does NOT reopen cpp#27: `awk` stays out of
+# `SAFE_SHELL_COMMANDS`, so `is_safe_shell_command("awk …")` and every cpp#27
+# regression test are untouched. Like `_is_safe_sed_print_only`, it is a
+# narrow, closed-world shape, checked per segment by `_is_safe_sub_command`
+# (the other segments of a pipeline still need their own tier1 predicate, so
+# `awk … | tee x` or `awk … > x` stay refused).
+#
+# Shell side (`_SAFE_AWK_READ_RE`):
+#   * options: only `-F <sep>` and `-v NAME=VALUE`, with literal values (a
+#     closed charset, or a single-quoted literal). `-f` (program file), `-e`,
+#     `-i`/`-l` (gawk include / extension load), `--…` long options and any
+#     other flag are refused;
+#   * the program is ONE single-quoted word, on one line (no double quote, so
+#     no shell expansion inside it; no newline, so no second command);
+#   * file operands share the sed charset but may not start with `-` (an
+#     operand-looking option) and may not contain `=` (an awk assignment).
+# Program side (`_awk_program_is_read_only`), lexical and fail-closed: any
+# doubt refuses. Refused anywhere in the program text:
+#   * `system`, `getline` (every form, not only `"cmd" | getline`), `fflush`,
+#     `ENVIRON` (the pilot environment carries tokens), `@` (gawk `@include`,
+#     `@load`, indirect calls);
+#   * any `|` other than the logical `||` (covers `print | "cmd"`,
+#     `"cmd" | getline`, the gawk coprocess `|&`);
+#   * any `>` AFTER the first `print`/`printf` keyword: `print > f` and
+#     `print >> f` write a file, and telling a comparison from a redirection
+#     inside a print statement needs a real awk parser. A comparison placed
+#     before the first print (`NR>=10 {print}`, `$1>5`) is admitted.
+_AWK_OPT_VALUE = r"(?:[A-Za-z0-9:,._/=+-]+|'[^'\n\r]+')"
+_SAFE_AWK_READ_RE = re.compile(
+    r"^\s*awk"
+    rf"(?:\s+(?:-F\s*{_AWK_OPT_VALUE}"
+    r"|-v\s*[A-Za-z_][A-Za-z0-9_]*=(?:[A-Za-z0-9:,._/+-]*|'[^'\n\r]*')))*"
+    r"\s+'(?P<prog>[^'\n\r]*)'"
+    r"(?:\s+[A-Za-z0-9_./][A-Za-z0-9_./-]*)*\s*$"
+)
+_AWK_FORBIDDEN_TOKENS = ("system", "getline", "fflush", "ENVIRON", "@")
+
+
+def _awk_program_is_read_only(prog: str) -> bool:
+    """True iff the awk program text can neither write nor run anything.
+
+    Lexical, fail-closed (see the cpp#324 comment above): a forbidden token
+    anywhere, a `|` that is not part of `||`, or a `>` after the first
+    `print`/`printf` refuses.
+    """
+    if any(tok in prog for tok in _AWK_FORBIDDEN_TOKENS):
+        return False
+    if "|" in prog.replace("||", ""):
+        return False
+    first_print = prog.find("print")
+    return not (first_print != -1 and ">" in prog[first_print:])
+
+
+def _is_safe_awk_read_only(sub: str) -> bool:
+    """True iff sub is `awk [-F SEP] [-v N=V]… '<read-only program>' [FILE…]`.
+
+    Closed-world shape (`_SAFE_AWK_READ_RE`) plus a fail-closed lexical check
+    of the program (`_awk_program_is_read_only`). See cpp#324 above.
+    """
+    m = _SAFE_AWK_READ_RE.match(sub)
+    return m is not None and _awk_program_is_read_only(m.group("prog"))
+
+
 def _is_safe_echo_literal(sub: str) -> bool:
     """True iff sub is `echo "quoted-literal-no-metachars"` or bare literal."""
     return bool(_SAFE_ECHO_QUOTED_RE.match(sub) or _SAFE_ECHO_LITERAL_RE.match(sub))
@@ -5096,6 +5189,63 @@ _MAKE_RE = re.compile(r"^\s*make\s+(\S+)\s*$")
 def is_safe_make_command(sub: str) -> bool:
     m = _MAKE_RE.match(sub)
     return bool(m and m.group(1) in SAFE_MAKE_TARGETS)
+
+
+# ── Local gates: name the admitted form in the refusal (cpp#317) ─────────────
+#
+# Pilots launch the two local gates in forms the classifier refuses, while an
+# admitted form exists for each. This changes no admission: the patterns below
+# only pick the text appended to a DEFAULT deny's message (permissions.py), and
+# are never consulted on any allow path. The admitted forms are the ones
+# cpp#207 (tracked script), SAFE_MAKE_TARGETS (cpp#45) and `bash-cargo`
+# (cpp#242) already admit. The hint section "Local gates" names the same forms;
+# a test keeps both channels in step.
+
+VERIFY_PIPELINE_ADMITTED_FORM = "`bash scripts/verify-pipeline.sh [base]`"
+VERIFY_BUNDLED_SKILLS_ADMITTED_FORM = (
+    "`make verify-bundled-skills` with nothing after the target, or "
+    "`cargo run -q --bin verify-bundled-skills`"
+)
+
+# The bare path, or one or more `NAME=value` prefixes before it (with or without
+# an interpreter). `\S*\s+` cannot backtrack across a token boundary.
+_VERIFY_PIPELINE_REFUSED_RE = re.compile(
+    r"\s*(?:(?:[A-Za-z_]\w*=\S*\s+)+(?:(?:bash|sh)\s+|\./)?)?"
+    r"scripts/verify-pipeline\.sh(?:\s|$)"
+)
+# `make verify-bundled-skills` followed by any token (`_MAKE_RE` admits none).
+_VERIFY_BUNDLED_SKILLS_REFUSED_RE = re.compile(
+    r"\s*make\s+verify-bundled-skills\s+\S"
+)
+
+_LOCAL_GATE_DENY_HINTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        _VERIFY_PIPELINE_REFUSED_RE,
+        f"the admitted form of this local gate is {VERIFY_PIPELINE_ADMITTED_FORM}; "
+        "the bare path and a NAME=value prefix are refused, and the script "
+        "finds the plan in the diff itself",
+    ),
+    (
+        _VERIFY_BUNDLED_SKILLS_REFUSED_RE,
+        "the admitted form of this local gate is "
+        f"{VERIFY_BUNDLED_SKILLS_ADMITTED_FORM}; a suffix after the make "
+        "target is refused",
+    ),
+)
+
+
+def local_gate_deny_hint(command: str) -> str | None:
+    """The admitted-form text for the first segment of ``command`` written in
+    one of the refused local-gate forms (cpp#317), else ``None``.
+
+    Message only: the caller has already decided the refusal and its
+    lethality, and nothing here feeds back into either.
+    """
+    for seg in _split_compound_command(command):
+        for pattern, hint in _LOCAL_GATE_DENY_HINTS:
+            if pattern.match(seg):
+                return hint
+    return None
 
 
 # ── Safe shell commands ──────────────────────────────────────────────────────
@@ -5499,8 +5649,15 @@ def is_safe_shell_command(sub: str) -> bool:
 # ── Safe GitHub CLI commands ─────────────────────────────────────────────────
 
 SAFE_GH_SUBCOMMANDS: dict[str, frozenset[str]] = {
+    # `create` is admitted only in the closed form `_GH_PR_CREATE_RE` reads
+    # (mika#3030): its --body-file is published in the PR.
     "pr":       frozenset({"create", "view", "list", "checkout", "diff", "checks"}),
-    "issue":    frozenset({"view", "list", "edit", "comment"}),
+    # `edit` and `comment` left this set with mika#3030: a pilot works on its
+    # branch and its PR, never on the ticket. A ticket label can start an
+    # engine flight, and a ticket comment is a public write. Both are now
+    # refused by explicit policy rules (`gh-issue-edit-deny`,
+    # `gh-issue-comment-deny`).
+    "issue":    frozenset({"view", "list"}),
     "run":      frozenset({"view", "list"}),
     "repo":     frozenset({"view"}),
     "release":  frozenset({"view", "list"}),
@@ -5517,10 +5674,35 @@ _GH_DOMAIN_RE = re.compile(r"^\s*gh\s+(\S+)\s+(\S+)")
 _GH_API_RE = re.compile(r"^\s*gh\s+api\b")
 _GH_API_MUTATION_RE = re.compile(r"-(X|method)\b|-(f|F|field|raw-field)\b|--input\b")
 
+# `gh pr create` (mika#3030). Its --body-file is published in the PR body, so
+# that path is confined like `gh pr edit`'s policy rule confines it: `-` or a
+# bare relative or `/tmp/` path, with no `..` and no `~`. The other flags are a
+# closed set, --repo stays in the senara-solutions organization, and every
+# value-taking flag consumes exactly one value, so a stray argument has no
+# slot. A double-quoted value may hold a backslash pair (`\``, `\$`), consumed
+# whole as bash reads it, but no bare `$` or backtick. The only redirect is a
+# trailing `2>&1`, which the compound splitter leaves on the segment.
+#
+# It stays a Tier 1 check, not a policy allow: `_bash_allow_is_chain_safe`
+# refuses any backtick in the raw text, escaped or not, and 17 of the 190
+# pipeline calls carry an escaped backtick in their title.
+_GH_VALUE = r"""(?:"(?:[^"\\$`]|\\.)*"|'[^']*'|[^\s"'\\$`;&|<>()~][^\s"'\\$`;&|<>()]*)"""
+_GH_BODY_FILE = r"(?:-|(?!\S*\.\.)(?:/tmp/)?\.?\w[\w./-]*)"
+_GH_PR_CREATE_RE = re.compile(
+    r"\s*gh\s+pr\s+create"
+    r"(?:\s+(?:--draft|-d|--help"
+    r"|(?:--title|-t|--body|-b|--base|-B|--head|-H|--label|-l|--reviewer|-r)(?:=|\s+)" + _GH_VALUE
+    + r"|(?:--repo|-R)(?:=|\s+)senara-solutions/[\w.-]+"
+    r"|(?:--body-file|-F)(?:=|\s+)" + _GH_BODY_FILE
+    + r"))+(?:\s+2>&1)?\s*"
+)
+
 
 def is_safe_gh_command(sub: str) -> bool:
     match = _GH_DOMAIN_RE.match(sub)
     if match:
+        if match.group(1, 2) == ("pr", "create"):
+            return _GH_PR_CREATE_RE.fullmatch(sub) is not None
         allowed = SAFE_GH_SUBCOMMANDS.get(match.group(1))
         if allowed is not None:
             return match.group(2) in allowed

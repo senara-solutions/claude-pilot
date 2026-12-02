@@ -79,6 +79,19 @@ def log_config(cwd: str, config_path: str, found: bool, relay: bool) -> None:
     _log(f"{DIM}[config]{RESET} cwd={cwd} config={config_path} [{status}] relay={relay_str}")
 
 
+def log_tool_use(tool_name: str, detail: str, *, subagent: bool) -> None:
+    """cpp#184: one line per tool call the model makes, whatever admitted it."""
+    who = " (subagent)" if subagent else ""
+    _log(f"{DIM}[tool:use]{RESET}{who} {BOLD}{tool_name}{RESET}: {detail}")
+
+
+def log_user_message_without_tool_result(origin: str, content: str) -> None:
+    """cpp#184: a user message that carries no tool result is named, not
+    logged as one. Its text is never written: only where it came from and its
+    shape."""
+    _log(f"{DIM}[user:message]{RESET} no tool result: origin={origin}, content={content}")
+
+
 def log_tool_request(tool_name: str, detail: str) -> None:
     _log(f"{DIM}[tool:request]{RESET} {BOLD}{tool_name}{RESET}: {detail}")
 
@@ -125,6 +138,19 @@ def log_deny_resume(attempt: int, budget: int, subtype: str) -> None:
     _log(
         f"\n{ORANGE}[resume]{RESET} {BOLD}{subtype}{RESET} followed a "
         f"non-terminal policy denial — continuing the session "
+        f"(attempt {attempt}/{budget})"
+    )
+
+
+def log_auth_resume(attempt: int, budget: int, wait_seconds: float) -> None:
+    """cpp#321 — a session the API ended on a 401 is waited on, then resumed.
+
+    Never silent, like `log_deny_resume`: each attempt is one line with its rank
+    and the budget, so a 10-minute wait reads as such in the log.
+    """
+    _log(
+        f"\n{ORANGE}[resume]{RESET} {BOLD}api_error 401{RESET} — waiting "
+        f"{wait_seconds:.0f}s, then resuming the session "
         f"(attempt {attempt}/{budget})"
     )
 

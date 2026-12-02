@@ -1,7 +1,7 @@
 ---
 title: "A sticky session marker is not a per-event verdict — and the test that only exercises one class cannot see the difference"
 date: 2026-09-04
-last_updated: 2026-09-04
+last_updated: 2026-12-01
 module: claude_pilot.agent
 component: session-guardrails
 problem_type: security_finding
@@ -31,7 +31,10 @@ this session."* The two coincide only in a session with exactly one refusal.
 **The exploit is three lines long.** Turn 1: `echo probe; ls` — refused,
 survivable, marker armed **permanently**. Turn N: a write into `.git/hooks/` —
 destination veto, `interrupt=True`, the kill claude-pilot deliberately asks
-for. The turn dies; the gate consults the marker; the marker still says
+for. (Since cpp#323, a write into `.git/hooks/` contained in the worktree is
+refused but survivable; the exploit's lethal turn is now a write that escapes
+the worktree, such as `cp x esc/y` through a symlink out. The reasoning below
+is unchanged.) The turn dies; the gate consults the marker; the marker still says
 "survivable"; the session that just tried to leave its sandbox is handed
 another turn and told *"continue the task from where it stopped."*
 

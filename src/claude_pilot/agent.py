@@ -9,11 +9,14 @@ to stdout when the session ends (success, error, or guardrail abort).
 from __future__ import annotations
 
 import asyncio
+import collections
 import dataclasses
 import json
 import os
+import re
 import sys
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 from claude_agent_sdk import (
@@ -24,6 +27,11 @@ from claude_agent_sdk import (
 )
 from claude_agent_sdk.types import (
     AssistantMessage,
+    HookContext,
+    HookInput,
+    HookJSONOutput,
+    PostToolUseFailureHookSpecificOutput,
+    PostToolUseHookSpecificOutput,
     RateLimitEvent,
     ResultMessage,
     StreamEvent,
@@ -35,11 +43,12 @@ from claude_agent_sdk.types import (
 from .guardrails import SessionGuardrails, TurnBoundaryEvent
 from .heartbeat import emit_heartbeat, emit_heartbeat_throttled
 from .inbox_writer import post_handoff
-from .permissions import CanUseTool, create_subagent_model_inherit_hook
+from .permissions import CanUseTool, _summarize_input, create_subagent_model_inherit_hook
 from .tier1 import DENIED_BASH_PATTERNS_HINT
 from .transcript_writer import record_sdk_message
 from .types import PilotConfig, ResultJson
 from .ui import (
+    log_auth_resume,
     log_cache_usage,
     log_deny_resume,
     log_deny_resume_failed,
@@ -51,12 +60,19 @@ from .ui import (
     log_prompt,
     log_reconnect,
     log_text,
+    log_tool_use,
     log_turn_summary,
     log_unhandled_message,
+    log_user_message_without_tool_result,
     log_verbose,
 )
 
 SDK_TERMINATION_SUBTYPES = frozenset({"error_max_turns", "error_max_budget_usd"})
+
+#: cpp#319: emitted INSTEAD of `success` when the SDK reports a failed API call.
+#: The SDK documents that shape as `subtype: "success"` with `is_error: True`
+#: and `api_error_status` set, so `subtype` alone reads it as a success.
+API_ERROR_SUBTYPE = "api_error"
 
 # cpp#187: named ceiling for `ClaudeAgentOptions.max_buffer_size`, passed into
 # the SDK below. Default (unset) is the SDK's own 1MB
@@ -388,6 +404,116 @@ class _DenyResumeController:
         log_deny_resume(self._used, self._budget, subtype)
 
 
+# ── cpp#321: resume a session the API ended on an expired OAuth token ────────
+#
+# The host OAuth token lives 8 h, and the egress proxy injects it host-side on
+# every request. Between its expiry and the renewal of the host file, every
+# request of the pilot gets a 401 and the session ends (cpp#319 classifies it
+# `api_error`). The renewals measured land 12 s and 3 min 15 s after the 401.
+# This reuses the cpp#151 resume path (`resume=<session id>`) under its OWN
+# budget: a blind, fixed wait — the credential file is never read, and the
+# sandbox does not mount it — then a resume, at most AUTH_RESUME_MAX_ATTEMPTS
+# times, for ONE 401 episode per run. Nothing else is resumed: a 502 and every
+# other `api_error` keep their cpp#319 classification, and the two cpp#151
+# exclusions (terminal refusal, interrupt `terminal_reason`) hold here too.
+
+#: The only `api_error_status` this resume covers.
+AUTH_RESUME_STATUS = 401
+
+#: Fixed wait before each resume, in seconds.
+AUTH_RESUME_WAIT_SECONDS = 60.0
+
+#: Resumes per run: 10 x 60 s = 10 minutes, past the longest measured episode.
+AUTH_RESUME_MAX_ATTEMPTS = 10
+
+#: The synthetic `AssistantMessage.error` the CLI emits for a 401. It is not a
+#: model turn: fed to the guardrails, ten of them in a row would trip
+#: `stall_detected` (five tool-less turns) long before the budget is spent.
+AUTH_FAILED_MESSAGE_ERROR = "authentication_failed"
+
+#: The follow-up prompt of a 401 resume. It claims nothing about the token: the
+#: wait is blind, and a resume that still gets a 401 simply ends again.
+AUTH_RESUME_NUDGE = (
+    "The previous turn ended because an API call was rejected with 401 "
+    "(authentication expired), not because of anything in your work. "
+    "claude-pilot waited and reopened this same session. Continue the task "
+    "from where it stopped: do not redo steps that already completed, and "
+    "check the state of the worktree before repeating a command."
+)
+
+#: The wait, injectable so the test suite never sleeps (cpp#321 AC5).
+_auth_resume_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+
+
+class _AuthResumeController:
+    """Bounded, blind, logged resume of a session the API ended on a 401.
+
+    One episode per run: once a resumed session gets a real model response,
+    the episode is over and a later 401 is not resumed. The budget is separate
+    from `_DenyResumeController`'s; neither consumes the other.
+    """
+
+    def __init__(
+        self,
+        budget: int = AUTH_RESUME_MAX_ATTEMPTS,
+        wait_seconds: float = AUTH_RESUME_WAIT_SECONDS,
+    ) -> None:
+        self._budget = max(0, budget)
+        self._used = 0
+        self._armed = False
+        self._episode_over = False
+        self.wait_seconds = wait_seconds
+
+    @property
+    def budget(self) -> int:
+        return self._budget
+
+    @property
+    def used(self) -> int:
+        return self._used
+
+    @property
+    def armed(self) -> bool:
+        return self._armed
+
+    def disarm(self) -> None:
+        self._armed = False
+
+    def note_assistant(self, message: Any) -> None:
+        """Close the episode on the first real model response after a resume."""
+        if (
+            self._used
+            and getattr(message, "error", None) is None
+            and getattr(message, "parent_tool_use_id", None) is None
+        ):
+            self._episode_over = True
+
+    def should_resume(
+        self,
+        message: Any,
+        subtype: str,
+        guardrails: SessionGuardrails,
+        session_id: str | None,
+    ) -> bool:
+        if subtype != "success" or getattr(message, "is_error", False) is not True:
+            return False
+        if getattr(message, "api_error_status", None) != AUTH_RESUME_STATUS:
+            return False
+        if self._episode_over or self._used >= self._budget:
+            return False
+        if session_id is None:
+            return False
+        if getattr(message, "terminal_reason", None) in ABORT_TERMINAL_REASONS:
+            return False
+        return not guardrails.terminal_policy_deny
+
+    def arm(self) -> None:
+        """Spend one attempt and ask the session loop to wait, then reconnect."""
+        self._used += 1
+        self._armed = True
+        log_auth_resume(self._used, self._budget, self.wait_seconds)
+
+
 def _session_options(options: Any, resume_from: str | None) -> Any:
     """The SDK options for one session: the originals, or a resuming copy.
 
@@ -494,9 +620,14 @@ async def _run_agent_inner(
     start_time = time.monotonic()
     session_id: str | None = None
     seen_init: bool = False
+    # cpp#184: tool_use ids already logged, so a block is logged once.
+    logged_tool_use_ids: set[str] = set()
     config = guardrails.config
 
     log_guardrail_config(config)
+    # Built once per session: a deny-resume reuses these options, so the
+    # one-shot notice is not re-armed by a resume.
+    turns_notice_hook = _create_turns_remaining_notice_hook(guardrails)
 
     options = ClaudeAgentOptions(
         permission_mode="default",
@@ -542,7 +673,11 @@ async def _run_agent_inner(
                         )
                     ],
                 )
-            ]
+            ],
+            # cpp#289: tell the model, once, that the turn cap is near. Both
+            # post-tool events, so a turn whose tool failed still crosses it.
+            "PostToolUse": [HookMatcher(hooks=[turns_notice_hook])],
+            "PostToolUseFailure": [HookMatcher(hooks=[turns_notice_hook])],
         },
         # cpp#187: raise the SDK reader's per-message buffer guard from its
         # 1MB default to a named ceiling. The guard (subprocess_cli.py
@@ -583,6 +718,12 @@ async def _run_agent_inner(
     # survivable refusal. One controller per run, so the budget is per run and
     # not per resumed session.
     deny_resume = _DenyResumeController(_resolve_max_deny_resumes())
+    # cpp#321: the 401 resume, under its own budget. `last_resume` names the
+    # controller that armed the latest reconnect, so a resumed session that
+    # never comes up reports the death that was deferred, not an older one.
+    auth_resume = _AuthResumeController()
+    last_resume: Literal["deny", "auth"] | None = None
+    resume_prompt = DENY_RESUME_NUDGE
 
     # Hoisted out of the session loop below: the guardrails object spans the
     # whole run, so its abort watcher and its `unhandled_message_types` ledger
@@ -609,7 +750,7 @@ async def _run_agent_inner(
                 async with ClaudeSDKClient(
                     options=_session_options(options, resume_from)
                 ) as client:
-                    await client.query(prompt if resume_from is None else DENY_RESUME_NUDGE)
+                    await client.query(prompt if resume_from is None else resume_prompt)
 
                     async for message in _merge_stream(client, guardrail_watcher):
                         if message is _GUARDRAIL_TRIP:
@@ -698,7 +839,13 @@ async def _run_agent_inner(
                             # one when several returned would leave phantom tools
                             # outstanding and hold the session to the tool ceiling.
                             guardrails.note_activity(_tool_result_count(message))
-                            if verbose:
+                            # cpp#184: only a message that carries a tool result is
+                            # logged as one. The others (40 over the first 22 pilots
+                            # after cpp#311, each ~2 min after the previous result)
+                            # were indistinguishable from a tool result in the log.
+                            if not _carries_tool_result(message):
+                                log_user_message_without_tool_result(*_user_message_shape(message))
+                            elif verbose:
                                 log_verbose("user message (tool result) received")
                             continue
 
@@ -741,7 +888,14 @@ async def _run_agent_inner(
                                     rejected=True,
                                     detail="Assistant turn refused: rate_limit (429)",
                                 )
-                            event = guardrails.on_assistant_message(
+                            auth_resume.note_assistant(message)
+                            # cpp#321: the CLI's synthetic 401 message is not a
+                            # model turn; counting it would trip stall_detected
+                            # during the bounded 401 resume.
+                            auth_failed = (
+                                getattr(message, "error", None) == AUTH_FAILED_MESSAGE_ERROR
+                            )
+                            event = None if auth_failed else guardrails.on_assistant_message(
                                 _content_blocks(message),
                                 message_id=getattr(message, "message_id", None),
                                 # cpp#185 D1: the SDK usage dict for this call —
@@ -782,10 +936,12 @@ async def _run_agent_inner(
                                     min_interval_secs=_HEARTBEAT_TURN_THROTTLE_SECS,
                                     meta={"task_id": task_id} if task_id else None,
                                 )
+                            is_subagent = getattr(message, "parent_tool_use_id", None) is not None
                             for block in _content_blocks(message):
                                 text = _text_of(block)
                                 if text:
                                     log_text(text)
+                                _log_tool_use_once(block, logged_tool_use_ids, is_subagent)
                             continue
 
                         if isinstance(message, ResultMessage):
@@ -806,6 +962,12 @@ async def _run_agent_inner(
                             # that fresh client never comes up.
                             if deny_resume.should_resume(message, subtype, guardrails, session_id):
                                 deny_resume.arm(subtype)
+                                last_resume = "deny"
+                                break
+                            # cpp#321: same placement and same `break`, for a 401.
+                            if auth_resume.should_resume(message, subtype, guardrails, session_id):
+                                auth_resume.arm()
+                                last_resume = "auth"
                                 break
 
                             # cpp#10: flush the marker for the still-open final turn
@@ -851,6 +1013,28 @@ async def _run_agent_inner(
                             termination_reason: str | None = (
                                 f"SDK limit reached: {subtype}" if is_sdk_termination else None
                             )
+
+                            # cpp#319: a session the API killed (401, 502…) ends in
+                            # `subtype: "success"` with `is_error: True`. Decided
+                            # BEFORE cpp#144 and mika#940, which both gate on
+                            # `status == "success"`: an API death keeps its own
+                            # subtype and never becomes `pipeline_incomplete`. The
+                            # other `is_error` ends (`error_max_turns`,
+                            # `error_during_execution`) are not `success` and keep
+                            # their classification.
+                            if status == "success" and getattr(message, "is_error", False) is True:
+                                subtype = API_ERROR_SUBTYPE
+                                status = "error"
+                                termination_reason = (
+                                    "API call failed: "
+                                    f"api_error_status={getattr(message, 'api_error_status', None)}, "
+                                    f"terminal_reason={getattr(message, 'terminal_reason', None)}"
+                                )
+                                if auth_resume.used:
+                                    termination_reason += (
+                                        f", resume attempts after 401: "
+                                        f"{auth_resume.used}/{auth_resume.budget}"
+                                    )
 
                             # cpp#144: absent-operator question contract. A headless
                             # pilot has nobody to answer `AskUserQuestion`, so the
@@ -1055,9 +1239,20 @@ async def _run_agent_inner(
                 )
                 break
 
-            if not deny_resume.armed:
+            if deny_resume.armed:
+                deny_resume.disarm()
+                resume_prompt = DENY_RESUME_NUDGE
+            elif auth_resume.armed:
+                auth_resume.disarm()
+                resume_prompt = AUTH_RESUME_NUDGE
+                # cpp#321: the wait is time the idle guardrail must not charge.
+                guardrails.pause_idle_timer()
+                try:
+                    await _auth_resume_sleep(auth_resume.wait_seconds)
+                finally:
+                    guardrails.resume_idle_timer()
+            else:
                 break
-            deny_resume.disarm()
             resume_from = session_id
     finally:
         guardrail_watcher.cancel()
@@ -1090,6 +1285,30 @@ async def _run_agent_inner(
     # dispatch-lib's `jq -r '.status // empty'` extraction would yield an
     # empty string. With it, downstream parsers always see a `^{` JSON line
     # with status="error" and a non-success subtype.
+    if not emitted_terminal and last_resume == "auth":
+        # cpp#321: a 401 resume was armed and the resumed session produced no
+        # terminal message. Report the cpp#319 death that was deferred.
+        duration_ms = int((time.monotonic() - start_time) * 1000)
+        _emit_result(
+            ResultJson(
+                status="error",
+                subtype=API_ERROR_SUBTYPE,
+                task_id=task_id,
+                session_id=session_id,
+                turns=guardrails.turns,
+                cost_usd=None,
+                duration_ms=duration_ms,
+                termination_reason=(
+                    "API call failed: api_error_status=401, and the resumed "
+                    "session produced no terminal message. Resume attempts "
+                    f"after 401: {auth_resume.used}/{auth_resume.budget}."
+                ),
+                api_error_status=AUTH_RESUME_STATUS,
+            )
+        )
+        emitted_terminal = True
+        exit_code = 1
+
     if not emitted_terminal and deny_resume.deferred_subtype is not None:
         # cpp#151: a resume was armed, so the ResultMessage branch emitted
         # nothing — and then the resumed session produced no terminal message of
@@ -1203,6 +1422,53 @@ def _tool_result_count(message: UserMessage) -> int:
         return 1
     count = sum(1 for block in content if _tool_result_block(block))
     return count if count > 0 else 1
+
+
+def _carries_tool_result(message: UserMessage) -> bool:
+    """cpp#184: whether a `UserMessage` carries at least one tool_result block.
+    Unlike `_tool_result_count`, no conservative floor: this decides what the
+    log says, not how many tool waits are retired."""
+    content = getattr(message, "content", None)
+    return isinstance(content, list) and any(_tool_result_block(b) for b in content)
+
+
+_ORIGIN_KIND_UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def _user_message_shape(message: UserMessage) -> tuple[str, str]:
+    """cpp#184: (origin, content shape) of a user message, never its text.
+
+    `origin.kind` is whatever the CLI sent, including kinds this SDK does not
+    model, so it is reduced to `[A-Za-z0-9_-]` and capped before it reaches a
+    log line. The content is described by type and total text length: a peer
+    message carries a body, and an injected turn can quote anything."""
+    origin = getattr(message, "origin", None)
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    origin_str = _ORIGIN_KIND_UNSAFE.sub("", kind)[:32] if isinstance(kind, str) else ""
+    content = getattr(message, "content", None)
+    if isinstance(content, str):
+        shape = f"str ({len(content)} chars)"
+    elif isinstance(content, list):
+        kinds = collections.Counter(_block_kind(b) for b in content)
+        chars = sum(len(t) for t in (_text_of(b) for b in content) if t is not None)
+        shape = ", ".join(f"{n} {k}" for k, n in sorted(kinds.items())) or "empty"
+        shape = f"{shape} ({chars} chars)"
+    else:
+        shape = type(content).__name__
+    return origin_str or "none", shape
+
+
+def _block_kind(block: Any) -> str:
+    """Wire type of a content block, dict-shaped or dataclass (cpp#145 idiom)."""
+    block_type = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+    if isinstance(block_type, str):
+        return _ORIGIN_KIND_UNSAFE.sub("", block_type)[:32] or "unknown"
+    return {
+        "TextBlock": "text",
+        "ToolUseBlock": "tool_use",
+        "ToolResultBlock": "tool_result",
+        "ThinkingBlock": "thinking",
+    }.get(type(block).__name__, "unknown")
 
 
 def _tool_result_block(block: Any) -> bool:
@@ -1321,13 +1587,73 @@ def _sdk_guardrail_kwargs(config: Any) -> dict[str, Any]:
     kwargs: dict[str, Any] = {}
     if config.maxTurns > 0:
         kwargs["max_turns"] = config.maxTurns
-    # maxBudgetUsd is TS-SDK-specific; the Python SDK accepts it via
-    # permission_mode/options extras if exposed. Include defensively.
+    # cpp#197: the dollar cap is enforced by the CLI (`--max-budget-usd`), which
+    # stops the run with a real `error_max_budget_usd` result once its cost
+    # ledger reaches the cap. There is no application-level cost guard behind
+    # it: leaving this kwarg out means no dollar cap at all. The ledger is an
+    # API-equivalent estimate, computed under subscription auth too.
     if config.maxBudgetUsd > 0:
-        # Attribute name varies by SDK version; set if the option exists.
-        # Leaving it out is safe — application-level guardrails still apply.
-        pass
+        kwargs["max_budget_usd"] = config.maxBudgetUsd
     return kwargs
+
+
+# cpp#289: turns left before `maxTurns` at which the model is told, once, to
+# land its work. Three implementation pilots died on `error_max_turns` on
+# 2026-10-14 with their work committed and no PR (mika#2693): the session never
+# saw its own turn count.
+TURNS_REMAINING_NOTICE = 50
+
+
+def turns_remaining_notice_text(turns_left: int) -> str:
+    """Kept short on purpose: the cache re-reads it on every later turn."""
+    return (
+        f"[claude-pilot] {turns_left} turns left before maxTurns. "
+        "Commit, push, skip to the end of the pipeline (verify, compound, PR)."
+    )
+
+
+def _create_turns_remaining_notice_hook(guardrails: SessionGuardrails) -> Any:
+    """Post-tool hook that injects the notice once the main loop reaches
+    `maxTurns - TURNS_REMAINING_NOTICE`.
+
+    `guardrails.turns` counts the main loop only (cpp#259), the unit of the
+    SDK's `maxTurns`. A call from inside a subagent (`agent_id` set) is
+    ignored: the notice would reach the subagent, not the pilot, and would
+    spend the single injection. A cap at or under the notice distance is
+    disarmed: the notice would fire on the first tool, which is not a warning
+    about the end.
+    """
+    injected = False
+
+    async def hook(
+        input_data: HookInput,
+        tool_use_id: str | None,
+        context: HookContext,
+    ) -> HookJSONOutput:
+        nonlocal injected
+        max_turns = guardrails.config.maxTurns
+        if injected or max_turns <= TURNS_REMAINING_NOTICE:
+            return {}
+        if input_data.get("agent_id"):
+            return {}
+        turns = guardrails.turns
+        if turns < max_turns - TURNS_REMAINING_NOTICE:
+            return {}
+        injected = True
+        turns_left = max_turns - turns
+        log_guardrail(
+            "turns_remaining_notice",
+            f"injected at turn {turns}/{max_turns} ({turns_left} left)",
+        )
+        text = turns_remaining_notice_text(turns_left)
+        output: PostToolUseHookSpecificOutput | PostToolUseFailureHookSpecificOutput
+        if input_data.get("hook_event_name") == "PostToolUseFailure":
+            output = {"hookEventName": "PostToolUseFailure", "additionalContext": text}
+        else:
+            output = {"hookEventName": "PostToolUse", "additionalContext": text}
+        return {"hookSpecificOutput": output}
+
+    return hook
 
 
 def _on_boundary(event: TurnBoundaryEvent) -> None:
@@ -1351,6 +1677,42 @@ def _content_blocks(message: AssistantMessage) -> list[Any]:
     msg = getattr(message, "message", message)
     content = getattr(msg, "content", None) or getattr(message, "content", None)
     return content if isinstance(content, list) else []
+
+
+def _tool_use_of(block: Any) -> tuple[str, str, dict[str, Any]] | None:
+    """(id, name, input) of a tool_use block, either shape (see `_text_of`)."""
+    if isinstance(block, dict):
+        if block.get("type") != "tool_use":
+            return None
+        bid, name, inp = block.get("id"), block.get("name"), block.get("input")
+    else:
+        t = getattr(block, "type", None)
+        if t != "tool_use" and type(block).__name__ != "ToolUseBlock":
+            return None
+        bid = getattr(block, "id", None)
+        name = getattr(block, "name", None)
+        inp = getattr(block, "input", None)
+    if not isinstance(name, str):
+        return None
+    return (str(bid or ""), name, inp if isinstance(inp, dict) else {})
+
+
+def _log_tool_use_once(block: Any, logged_ids: set[str], subagent: bool) -> None:
+    """cpp#184: log every tool call from the stream, the only place that sees
+    them all. A tool admitted upstream of `can_use_tool` (settings allow rules,
+    Read/Glob/Grep) left no line at all: pilot 67156183 made 15 calls and its
+    log showed one. Newlines are folded so a multi-line command stays on one
+    grep-able line (cpp#262)."""
+    tool_use = _tool_use_of(block)
+    if tool_use is None:
+        return
+    bid, name, inp = tool_use
+    if bid and bid in logged_ids:
+        return
+    if bid:
+        logged_ids.add(bid)
+    detail = " ".join(_summarize_input(name, inp).split())
+    log_tool_use(name, detail, subagent=subagent)
 
 
 def _text_of(block: Any) -> str | None:

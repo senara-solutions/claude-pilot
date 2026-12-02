@@ -36,10 +36,12 @@ from .policy import Policy, evaluate, load_policy
 from .tier1 import (
     _GIT_MERGE_BASE_SUBSTITUTIONS,
     _blank_heredoc_bodies,
+    _command_creates_link,
     _is_ce_scratch_variable_ref,
     _is_contained_redirect_target,
     _is_lexically_disqualified_redirect_target,
     _is_mktemp_scratch_redirect_target,
+    _is_safe_sub_command,
     _is_transitive_ce_scratch_mkdir_target,
     _is_transitive_ce_scratch_redirect_target,
     _is_transitive_ce_scratch_sink_target,
@@ -65,6 +67,7 @@ from .tier1 import (
     is_tier3_dangerous,
     is_tier3_dangerous_for_lethality,
     is_within_project,
+    local_gate_deny_hint,
     readonly_procsub_survivable,
     rm_confined_to_pilot_scratch,
     rm_targets_mktemp_scratch,
@@ -696,6 +699,44 @@ def _bash_allow_is_chain_safe(
     if pd.decision == "allow" and pd.rule_id == "bash-git-show-redirect":
         return True
 
+    # `bash-sed-range-extract-3178` (cpp#325) — second sanctioned exception to
+    # the wholesale `>` veto, in the same place and order as
+    # `bash-git-show-redirect`: after the substitution / heredoc / here-string
+    # / bare-`&` vetoes above. Its anchored YAML regex admits exactly
+    # `sed -n '<N>,<M>p' skills/bundled/_shared/test-dispatch-lib.sh >[>]
+    # skills/bundled/_shared/tests/test_dispatch_lib_<nom>.sh`, space-separated
+    # only (no `\s`, so no newline), so no second command can ride it. The
+    # target is ALSO re-validated at the admission point: `_segment_write_kind`
+    # classifies the segment `bash-redirect`, so `_destination_veto_reason`
+    # resolves it (symlink-aware worktree containment + control plane) in
+    # `create_permission_handler`. The target sits on the control plane
+    # (`skills/bundled/`), so it passes there only through the single
+    # ratified exception `_CPP325_RANGE_EXTRACT_TARGET_RE`, coupled to this
+    # same rule_id. Fails CLOSED on rename or removal.
+    #
+    # SOLE CONSUMER: senara-solutions/mika#3178 (the verbatim split of the
+    # dispatch-lib test aggregate, decision D1(a)). REMOVAL CONDITION: remove
+    # this branch together with the YAML rule when mika#3178 is closed; a
+    # dormant claude-pilot ticket opened with cpp#325's PR tracks it.
+    if pd.decision == "allow" and pd.rule_id == "bash-sed-range-extract-3178":
+        return True
+
+    # `bash-sed-range-extract-3178-fixtures` (cpp#328) — the bounded widening
+    # of the branch above, same place, same order, same reasoning: its
+    # anchored YAML regex admits exactly `sed -n '<N>,<M>p' <aggregate> >>
+    # skills/bundled/_shared/tests/lib-dispatch-lib-<nom>-fixtures.sh`, in
+    # APPEND only (`>` is not in the pattern), space-separated only. The
+    # target passes the control plane (cpp#42) only through the paired
+    # `_CPP328_FIXTURES_*` entry of the exception, coupled to this rule_id.
+    # SOLE CONSUMER: senara-solutions/mika#3178. REMOVAL CONDITION: removed
+    # together with the cpp#325 branch above, when mika#3178 is closed
+    # (dormant claude-pilot#326).
+    if (
+        pd.decision == "allow"
+        and pd.rule_id == "bash-sed-range-extract-3178-fixtures"
+    ):
+        return True
+
     # `bash-for-loop-safe-body` (cpp#92) — sanctioned exception to chain-safe's
     # segment split, mirroring `bash-git-show-redirect`. The rule's YAML regex
     # constrains the ENTIRE command shape (anchored `^for … done$`, enumerated
@@ -792,10 +833,16 @@ def _bash_allow_is_chain_safe(
 # run (cpp#128 option B):
 #
 #   * `_destination_veto_reason` — worktree containment / control-plane
-#     denylist (cpp#38, cpp#42). Hard-coded terminal at its own call site, and
-#     ALSO consulted by this helper so the containment boundary is terminal on
+#     denylist (cpp#38, cpp#42). Terminal at its own call site, and ALSO
+#     consulted by this helper so the containment boundary is terminal on
 #     every denial route, not only on the one that happened to match a
-#     write-capable allow rule. Without that second check the boundary degrades
+#     write-capable allow rule. cpp#323 (form A, operator decision of
+#     2026-12-01, lethality only) draws the frontier on both routes alike:
+#     OUTSIDE the worktree, or not provably contained, is terminal; a veto
+#     whose every vetoed destination is IN the worktree and on the control
+#     plane is survivable — still refused, the session goes on. Decided over
+#     all write segments by `_dest_veto_is_contained_control_plane_only`,
+#     never on the first reason's text. Without that second check the boundary degrades
 #     from a one-shot tripwire into a probing oracle: `mkdir -p /outside/x`
 #     matches `bash-mkdir`, reaches the veto at its own call site and halts,
 #     while `echo "go"; mkdir -p /outside/x` fails chain-safety, never reaches
@@ -905,13 +952,18 @@ def _bash_allow_is_chain_safe(
 #      `bash -c`/`sh -c`/`eval`, process substitution (`<(`/`>(`) — the
 #      pre-existing `TIER3_PATTERNS` set minus its own trailing catch-all —
 #      PLUS the new `chmod -R`/`chown -R`/`dd`/`mkfs`/`truncate`/fork-bomb.
-#   2. A redirect target that resolves outside the worktree (cpp#38) or onto
-#      the control plane (cpp#42) — including the `~`/`$HOME`/`${HOME}`/
-#      `$OLDPWD` respelling class (cpp#154 D3) and any other disqualified or
-#      unparseable operand, all fail-closed via `_destination_veto_reason`.
-#      cpp#230: a sed `w FILE` / `W FILE` / `s///w FILE` destination is judged
-#      the same way (`_sed_write_veto_reason`); a sed script the reader cannot
-#      parse proves no destination and stays survivable.
+#   2. A write destination (redirect, cp/mv, mkdir, git show >, sed `w`) that
+#      resolves outside the worktree (cpp#38) — including the `~`/`$HOME`/
+#      `${HOME}`/`$OLDPWD` respelling class (cpp#154 D3) and any other
+#      disqualified or unparseable operand, all fail-closed via
+#      `_destination_veto_reason`, plus a `mv` whose source escapes. A
+#      destination on the control plane (cpp#42) is terminal ONLY next to such
+#      an escape: when every vetoed destination of the command is contained in
+#      the worktree and on the control plane, the refusal is survivable
+#      (cpp#323). cpp#230: a sed `w FILE` / `W FILE` / `s///w FILE`
+#      destination is judged the same way (`_sed_write_veto_reason`); a sed
+#      script the reader cannot parse proves no destination and stays
+#      survivable.
 #   3. No parseable `command` at all (missing key or non-string value).
 # Everything else — including an absolute redirect target that actually
 # resolves INSIDE the worktree, and the new `_PROVEN_DANGEROUS_VERB_PATTERNS_
@@ -930,8 +982,8 @@ def _denial_is_terminal(tool_name: str, tool_input: dict[str, Any], cwd: str) ->
 
     ``True`` (terminal) ONLY for: a Bash command matching the proven-danger
     verb set (``tier1.is_tier3_dangerous_for_lethality``, cpp#205); a Bash
-    command whose write destination — including a REDIRECT target (cpp#154)
-    — is PROVEN to escape ``cwd`` or land on the control plane; and a Bash
+    command with a vetoed write destination — including a REDIRECT target
+    (cpp#154) — that escapes ``cwd`` or cannot be proven contained; and a Bash
     request that carries no parseable ``command`` at all — a missing key and a
     non-string value are the same condition and must classify the same way, so
     both fail closed. An explicitly EMPTY string is a parseable command and is
@@ -939,6 +991,22 @@ def _denial_is_terminal(tool_name: str, tool_input: dict[str, Any], cwd: str) ->
     including one a syntactic classifier merely COULD NOT PARSE OR PROVE, the
     over-refusal class mika#1686 named — defaults to survivable, unconditionally,
     with no per-shape carve-out required.
+
+    The control-plane frontier (cpp#323, form A of 2026-12-01, lethality
+    only): outside the worktree is terminal; on the control plane INSIDE the
+    worktree is survivable. A destination veto whose every vetoed destination
+    is contained in the worktree and on the control plane (cpp#42 list) returns
+    ``False``: the write stays refused, with its unchanged message, and the
+    session goes on, spending the cpp#151 resume budget like any survivable
+    refusal. One escaping or unprovable vetoed destination anywhere in the
+    command keeps it ``True``, and so does a segment the walks cannot vouch
+    for: a link creator, a ``cd``, a ``mv`` source not proven contained, or a
+    writer they do not model (``tee``, ``touch``, ``install``…) that tier1 does
+    not read as safe. The verdict is taken over every segment by
+    ``_dest_veto_is_contained_control_plane_only``, never on the text of the
+    veto reason, which names only the FIRST vetoed destination. The
+    destructive verbs of rule (a) (``rm -rf .claude``, ``chmod -R … .git``)
+    are decided above, by the verb, and stay terminal.
 
     ``_destination_veto_reason`` is defined below; it is total (``None`` for a
     non-string or empty command, segments classified structurally by their
@@ -1035,6 +1103,51 @@ def _denial_is_terminal(tool_name: str, tool_input: dict[str, Any], cwd: str) ->
     # never reaches here; mkdir/cp/mv destination vetoes are classified by
     # leading word (unaffected by `<`/`>` masking); a real UNQUOTED outer
     # redirect (`> /etc/passwd`) is TOP-level and is never masked.
+    # cpp#241: quoted heredoc bodies are masked too; see `_lethality_veto_command`.
+    return _lethality_destination_verdict(command, cwd) == "terminal"
+
+
+def _lethality_destination_verdict(command: str, cwd: str) -> str:
+    """The destination half of ``_denial_is_terminal``'s verdict, once:
+    ``"none"`` (no lethality veto), ``"control_plane_only"`` (a veto spared by
+    cpp#323: survivable) or ``"terminal"``. ``_denial_is_terminal`` reads it
+    after its verb check; ``_is_cpp323_survivable_veto`` reads the middle value
+    to keep the refusal text identical to ``main``."""
+    veto_command = _lethality_veto_command(command)
+    # cpp#201: `for_lethality=True` narrows exactly one case — a redirect
+    # target rooted at a variable the SAME command assigns from `mktemp`'s
+    # own output (`tier1._is_mktemp_scratch_redirect_target`) is not, on its
+    # own, grounds to end the session; every other veto reason (proven
+    # out-of-worktree, `~`, `..`, `$HOME`/`$OLDPWD`/`$(...)`/a bare `$`, or
+    # any other malformed/unrecognized operand) is unaffected and still
+    # vetoes — see `tier1._is_mktemp_scratch_redirect_target`'s block comment
+    # for why the cut is drawn this narrowly rather than on the mere presence
+    # of `$` (a wider cut regresses the ratified `$HOME`-stays-terminal
+    # invariant, cpp#154 D3 / cpp#157). The write stays refused either way —
+    # this call's `False` sibling (used everywhere else
+    # `_destination_veto_reason` is called) still vetoes it for the REFUSAL.
+    #
+    # cpp#323: a veto whose EVERY vetoed destination is contained in the
+    # worktree and on the control plane is survivable — the refusal stands, the
+    # session goes on. Decided over all segments by
+    # `_dest_veto_is_contained_control_plane_only`, never on the text of the
+    # first reason (which is the control plane's on `cp a .claude/x && cp b
+    # esc/y`). Any other vetoed destination keeps the whole refusal terminal.
+    if (
+        _redirect_destination_veto_reason(veto_command, cwd) is None
+        and _destination_veto_reason(veto_command, cwd, for_lethality=True) is None
+    ):
+        return "none"
+    if _dest_veto_is_contained_control_plane_only(veto_command, cwd, for_lethality=True):
+        return "control_plane_only"
+    return "terminal"
+
+
+def _lethality_veto_command(command: str) -> str:
+    """The command text the lethality vetoes read (cpp#236, cpp#241): quoted,
+    substituted and quoted-heredoc-body ``<``/``>`` masked out. Factored out of
+    ``_denial_is_terminal`` unchanged, so ``_is_cpp323_survivable_veto`` reads
+    exactly the same text as ``_denial_is_terminal``."""
     veto_command = (
         _mask_lethality_redirect_chars(command)
         if _needs_lethality_redirect_mask(command)
@@ -1051,23 +1164,16 @@ def _denial_is_terminal(tool_name: str, tool_input: dict[str, Any], cwd: str) ->
     # `<<PY` body stay terminal. Composes after the cpp#236 substitution mask.
     if _needs_lethality_heredoc_mask(command):
         veto_command = _mask_lethality_heredoc_redirect_chars(veto_command)
-    if _redirect_destination_veto_reason(veto_command, cwd) is not None:
-        return True
-    # cpp#201: `for_lethality=True` narrows exactly one case — a redirect
-    # target rooted at a variable the SAME command assigns from `mktemp`'s
-    # own output (`tier1._is_mktemp_scratch_redirect_target`) is not, on its
-    # own, grounds to end the session; every other veto reason (proven
-    # out-of-worktree, control-plane, `~`, `..`, `$HOME`/`$OLDPWD`/`$(...)`/a
-    # bare `$`, or any other malformed/unrecognized operand) is unaffected
-    # and still returns True here — see `tier1._is_mktemp_scratch_redirect_
-    # target`'s block comment for why the cut is drawn this narrowly rather
-    # than on the mere presence of `$` (a wider cut regresses the ratified
-    # `$HOME`-stays-terminal invariant, cpp#154 D3 / cpp#157). The write
-    # stays refused either way — this call's `False` sibling (used
-    # everywhere else `_destination_veto_reason` is called) still vetoes it
-    # for the REFUSAL. See `_destination_veto_reason`'s own docstring and its
-    # per-target loop for the mechanism.
-    return _destination_veto_reason(veto_command, cwd, for_lethality=True) is not None
+    return veto_command
+
+
+def _is_cpp323_survivable_veto(command: str, cwd: str) -> bool:
+    """Whether ``_denial_is_terminal`` finds a lethality veto on ``command`` and
+    spares it under cpp#323 alone. Used on the refusal path to keep the text
+    sent to the model identical to ``main``: before cpp#323 such a refusal was
+    terminal and carried ``pd.reason``, so the cpp#201 message override (which
+    fires only for a survivable destination veto) must not pick it up."""
+    return _lethality_destination_verdict(command, cwd) == "control_plane_only"
 
 
 # ── Destination validation for write-capable structural rules (cpp#38, cpp#42) ─
@@ -1121,6 +1227,85 @@ _CONTROL_PLANE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^crates/mika-agent/src/well_known_agents\.rs$"),  # mika agent identities
     re.compile(r"^\.mika(/|$)"),                  # ~/.mika runtime config
 )
+
+# THE RATIFIED EXCEPTIONS to the control-plane denylist above (cpp#42). The
+# first was ratified by the operator on 2026-11-27 in the body of cpp#325
+# (amendment, AC7 to AC10); its bounded widening, cpp#328, follows it below.
+# It lives HERE, next to the list it pierces, in claude-pilot's own code: no
+# file the mika loop can edit carries it.
+#
+# * PATH: the canonical worktree-relative resolved path must match this single
+#   anchored pattern. Resolution happens first, so a symlinked `tests/` or a
+#   symlinked target file that lands anywhere else (`.git/hooks/...`, the
+#   aggregate, `dispatch-lib.sh`) does not match and stays refused.
+# * WRITE: only a `bash-redirect` segment, and only when the policy admitted
+#   the WHOLE command under `_CPP325_RANGE_EXTRACT_RULE_ID`. The rule_id is
+#   passed in by the admission caller; every other caller passes none. A rename
+#   or removal of the YAML rule makes the comparison fail, and the exception
+#   falls with it (fail closed).
+# * STILL REFUSED: any other Bash write under `skills/bundled/`, including to
+#   this same directory by another form or under another rule_id, and to the
+#   aggregate.
+#
+# SOLE CONSUMER: senara-solutions/mika#3178 (verbatim split of the dispatch-lib
+# test aggregate). REMOVAL CONDITION: remove this exception together with the
+# `bash-sed-range-extract-3178` rule when mika#3178 is closed; a dormant
+# claude-pilot ticket opened with cpp#325's PR tracks it.
+_CPP325_RANGE_EXTRACT_RULE_ID = "bash-sed-range-extract-3178"
+_CPP325_RANGE_EXTRACT_TARGET_RE = re.compile(
+    r"^skills/bundled/_shared/tests/test_dispatch_lib_[a-z0-9_]+\.sh$"
+)
+# The segment itself must ALSO have the rule's exact shape, so the rule_id
+# alone never carries another redirect form through. Byte-identical to the
+# YAML rule's pattern; a test pins the equality.
+_CPP325_RANGE_EXTRACT_SEGMENT_RE = re.compile(
+    r"^sed +-n +'[0-9]+,[0-9]+p' +skills/bundled/_shared/test-dispatch-lib\.sh"
+    r" +>>? *skills/bundled/_shared/tests/test_dispatch_lib_[a-z0-9_]+\.sh *$"
+)
+
+# The bounded widening of the cpp#325 exception to the cpp#42 control-plane
+# denylist (cpp#328, decision of 2026-11-27 in the body of cpp#328), for the
+# same sole consumer: mika#3178
+# stores the groom-gate helpers shared across families in a fixtures library
+# (flight 2, PR mika#3186). Same four conditions, same place, its own pair:
+#
+# * PATH: the RESOLVED worktree-relative path must match
+#   `lib-dispatch-lib-<nom>-fixtures.sh` directly in `tests/`, anchored at both
+#   ends. The `-fixtures` suffix keeps the suite skeleton
+#   `lib-dispatch-lib-suite.sh` and the library `lib-mika-bin.sh` out.
+# * WRITE: a `bash-redirect` segment admitted under
+#   `_CPP328_FIXTURES_RULE_ID`, whose shape is APPEND ONLY: `>>`, never `>`
+#   (a library starts with a header written by Write; `>` could clobber one).
+# * The pair does not cross the cpp#325 one: the cpp#325 shape with this
+#   rule_id, or this shape with the cpp#325 rule_id, stays refused.
+#
+# SOLE CONSUMER: senara-solutions/mika#3178. REMOVAL CONDITION: remove this
+# entry together with the cpp#325 one and the
+# `bash-sed-range-extract-3178-fixtures` rule when mika#3178 is closed
+# (dormant claude-pilot#326).
+_CPP328_FIXTURES_RULE_ID = "bash-sed-range-extract-3178-fixtures"
+_CPP328_FIXTURES_TARGET_RE = re.compile(
+    r"^skills/bundled/_shared/tests/lib-dispatch-lib-[a-z0-9_-]+-fixtures\.sh$"
+)
+# Byte-identical to the YAML rule's pattern; a test pins the equality.
+_CPP328_FIXTURES_SEGMENT_RE = re.compile(
+    r"^sed +-n +'[0-9]+,[0-9]+p' +skills/bundled/_shared/test-dispatch-lib\.sh"
+    r" +>> *skills/bundled/_shared/tests/lib-dispatch-lib-[a-z0-9_-]+-fixtures\.sh *$"
+)
+
+# The ratified exceptions, as PAIRED entries keyed on the admitting rule_id:
+# a rule_id selects its own segment shape and its own path anchor, and no
+# other.
+_CONTROL_PLANE_EXCEPTIONS: dict[str, tuple[re.Pattern[str], re.Pattern[str]]] = {
+    _CPP325_RANGE_EXTRACT_RULE_ID: (
+        _CPP325_RANGE_EXTRACT_SEGMENT_RE,
+        _CPP325_RANGE_EXTRACT_TARGET_RE,
+    ),
+    _CPP328_FIXTURES_RULE_ID: (
+        _CPP328_FIXTURES_SEGMENT_RE,
+        _CPP328_FIXTURES_TARGET_RE,
+    ),
+}
 
 # The literal path each pattern above protects, one per pattern, for the
 # question the patterns cannot answer: whether a DIRECTORY contains control
@@ -1520,6 +1705,38 @@ def _is_control_plane_path(dest: str, cwd: str) -> bool:
     return any(pat.match(rel) for pat in _CONTROL_PLANE_PATTERNS)
 
 
+def _is_cpp325_control_plane_exception(
+    dest: str, cwd: str, *, seg: str, kind: str, rule_id: str | None
+) -> bool:
+    """Whether ``dest`` falls under one of the ratified exceptions to the
+    control-plane denylist (``_CONTROL_PLANE_EXCEPTIONS``: cpp#325 and its
+    bounded widening cpp#328). Requires all four: the write is a
+    ``bash-redirect``, the policy admitted the command under a rule_id of the
+    table, the segment has THAT entry's exact shape, and the RESOLVED
+    worktree-relative path matches THAT entry's anchored pattern. Any failure
+    to resolve is ``False`` (the control-plane veto then applies)."""
+    if kind != "bash-redirect" or rule_id is None:
+        return False
+    entry = _CONTROL_PLANE_EXCEPTIONS.get(rule_id)
+    if entry is None:
+        return False
+    segment_re, target_re = entry
+    if segment_re.match(seg) is None:
+        return False
+    try:
+        resolved_cwd = Path(cwd).resolve(strict=True)
+    except OSError:
+        return False
+    if Path(dest).is_absolute():
+        return False
+    abs_path = (resolved_cwd / dest).resolve(strict=False)
+    try:
+        rel = abs_path.relative_to(resolved_cwd).as_posix()
+    except ValueError:
+        return False
+    return target_re.match(rel) is not None
+
+
 # ── Sanctioned /tmp scratch directory for `mkdir` (cpp#143) ────────────────────
 #
 # `_destination_veto_reason` (below) is otherwise blind to any distinction
@@ -1633,12 +1850,17 @@ def _is_sanctioned_tmp_scratch(
 _SED_W_INERT_DESTINATIONS = frozenset({"/dev/stdout", "/dev/stderr", "/dev/null"})
 
 
-def _sed_write_veto_reason(command: str, cwd: str) -> str | None:
+def _sed_write_veto_reason(
+    command: str, cwd: str, *, skip_control_plane: bool = False
+) -> str | None:
     """Veto reason for the first sed `w`/`W`/`s///w` destination (cpp#230) that
     is rooted at an unresolved `$`/`~`, resolves outside the worktree, or lands
     on the control plane; else ``None``. Same checks, same order, as the
     cp/mv/mkdir destinations in `_destination_veto_reason`. `/tmp` has no carve:
     a sed write there is outside the worktree, as for `sed -i`.
+
+    ``skip_control_plane`` (cpp#323): drop the control-plane check only, so the
+    caller can ask whether anything OTHER than the control plane vetoes.
 
     Heredoc bodies are blanked first: `_split_compound_command` cuts on a bare
     newline, so a body line quoting ``sed 'w /etc/x' f`` would otherwise read as
@@ -1659,7 +1881,7 @@ def _sed_write_veto_reason(command: str, cwd: str) -> str | None:
                     f"sed write destination {dest!r} resolves outside the "
                     "worktree (cpp#230)"
                 )
-            if _is_control_plane_path(dest, cwd):
+            if not skip_control_plane and _is_control_plane_path(dest, cwd):
                 return (
                     f"sed write destination {dest!r} is on the agent control "
                     "plane (cpp#230 / cpp#42 denylist)"
@@ -1668,10 +1890,23 @@ def _sed_write_veto_reason(command: str, cwd: str) -> str | None:
 
 
 def _destination_veto_reason(
-    command: str, cwd: str, *, for_lethality: bool = False
+    command: str,
+    cwd: str,
+    *,
+    for_lethality: bool = False,
+    rule_id: str | None = None,
+    skip_control_plane: bool = False,
 ) -> str | None:
     """Veto reason if any write-capable segment's destination escapes the
     worktree (cpp#38) or lands on the agent control plane (cpp#42); else ``None``.
+
+    ``skip_control_plane`` (cpp#323, default ``False``): drop the control-plane
+    check, and only it, so the walk goes on past a control-plane destination
+    to the next destination and the next segment. ``None`` then means that no
+    destination of the whole command is vetoed for any OTHER reason (escape,
+    unresolved root, unparseable operand). Only
+    ``_dest_veto_is_contained_control_plane_only`` passes ``True``; every
+    refusal caller keeps the default and is unchanged.
 
     Per-segment so a compound like ``mkdir a && cp s esc/x`` validates each write
     target independently. Each segment is classified STRUCTURALLY by its leading
@@ -1732,7 +1967,9 @@ def _destination_veto_reason(
     # admitted sed shapes cannot carry a `w`, and a veto on the allow path would
     # carry `interrupt=True`.
     if for_lethality:
-        sed_reason = _sed_write_veto_reason(command, cwd)
+        sed_reason = _sed_write_veto_reason(
+            command, cwd, skip_control_plane=skip_control_plane
+        )
         if sed_reason is not None:
             return sed_reason
     for seg in _split_compound_command(command):
@@ -2108,7 +2345,13 @@ def _destination_veto_reason(
                     f"destination {dest!r} resolves outside the worktree "
                     "(cpp#38 symlink-traversal containment)"
                 )
-            if _is_control_plane_path(dest, cwd):
+            if not skip_control_plane and _is_control_plane_path(dest, cwd):
+                # cpp#325 / cpp#328: the ratified exceptions, each coupled to
+                # its admitting rule_id (only the admission caller passes one).
+                if _is_cpp325_control_plane_exception(
+                    dest, cwd, seg=seg, kind=kind, rule_id=rule_id
+                ):
+                    continue
                 return (
                     f"destination {dest!r} is on the agent control plane "
                     "(cpp#42 denylist)"
@@ -2116,7 +2359,9 @@ def _destination_veto_reason(
     return None
 
 
-def _redirect_destination_veto_reason(command: str, cwd: str) -> str | None:
+def _redirect_destination_veto_reason(
+    command: str, cwd: str, *, skip_control_plane: bool = False
+) -> str | None:
     """The containment (cpp#38) and control-plane (cpp#42) half of cpp#154's AC1,
     for REDIRECT targets; ``None`` when every redirect target is a contained
     working file.
@@ -2201,12 +2446,142 @@ def _redirect_destination_veto_reason(command: str, cwd: str) -> str | None:
                 f"redirect destination {dest!r} resolves outside the worktree "
                 "(cpp#38 symlink-traversal containment)"
             )
-        if _is_control_plane_path(dest, cwd):
+        if not skip_control_plane and _is_control_plane_path(dest, cwd):
             return (
                 f"redirect destination {dest!r} is on the agent control plane "
                 "(cpp#42 denylist)"
             )
     return None
+
+
+def _dest_veto_is_contained_control_plane_only(
+    command: str,
+    cwd: str,
+    *,
+    for_lethality: bool,
+    rule_id: str | None = None,
+) -> bool:
+    """cpp#323: whether a destination veto that the caller has ALREADY found
+    stands on the control plane alone, every vetoed destination being contained
+    in the worktree. ``True`` makes the refusal survivable; it never admits.
+
+    The verdict is taken over the WHOLE command, never on the text of the veto
+    reason. ``_destination_veto_reason`` returns the FIRST reason it meets, so
+    ``cp a .claude/x && cp b esc/y`` (``esc`` a symlink out of the worktree)
+    returns the control-plane reason although its second segment escapes. Here
+    the same walks are run again with the control-plane check switched off
+    (``skip_control_plane=True``): they then go past every control-plane
+    destination and return a reason only for a destination vetoed for another
+    cause, in any segment, in any order. ``None`` from all of them means the
+    control plane was the only cause.
+
+    Fail-closed on every axis, so a ``False`` keeps the refusal terminal:
+
+    * a destination outside the worktree, through ``..``, an absolute path or a
+      symlink (``is_within_project`` resolves), or an unresolvable ``cwd``;
+    * a destination rooted at an unresolved ``$`` or ``~``, or one that cannot
+      be parsed (the walks return a reason for both);
+    * a ``mv`` whose SOURCE is not proven contained: a ``mv`` deletes its
+      source, so ``mv /etc/passwd skills/bundled/x`` and ``mv esc/passwd
+      skills/bundled/x`` (``esc`` a symlink out) write outside the worktree
+      although their destination is contained. The lexical
+      ``_mv_has_escaping_source`` (cpp#280) is not enough here: it reads a
+      clean relative source as contained without resolving it. So each source
+      must parse, carry no ``$``/``~`` root, and have a parent directory that
+      RESOLVES inside the worktree (``mv`` moves the last component itself,
+      without following it);
+    * a command that creates a link anywhere (``ln``, ``link``, ``cp -s``,
+      ``tier1._command_creates_link``, the cpp#273 guard): the resolution
+      above is done before the command runs, so ``ln -s /etc .claude/l && cp
+      b .claude/l/y`` would read as contained;
+    * a ``cd``, ``pushd`` or ``popd`` segment: every relative destination above
+      is resolved against the worktree, which a change of directory voids;
+    * any other segment that is neither a write the walks model
+      (``_segment_write_kind``, or a sed ``w``) nor a segment tier1 itself
+      reads as safe (``_is_safe_sub_command``). The walks see only the writes
+      they model; ``cp a .claude/x; tee /etc/x < f`` would otherwise be spared
+      on the strength of its first segment while its second writes outside.
+      An unmodelled writer ALONE is non-terminal on ``main`` and stays so
+      (the residual gap named in the doctrine block above
+      ``_denial_is_terminal``); next to a control-plane write it keeps the
+      refusal terminal, as before cpp#323;
+    * a non-string or empty command.
+
+    ``for_lethality`` and ``rule_id`` are passed through so the walks are the
+    ones the caller's own veto came from: ``True`` on the refusal path
+    (``_denial_is_terminal``), ``False`` with the admitting ``rule_id`` on the
+    admission path.
+    """
+    if not isinstance(command, str) or not command:
+        return False
+    if _command_creates_link(command):
+        return False
+    if not _segments_are_modelled_or_read_only(command, cwd):
+        return False
+    if (
+        _destination_veto_reason(
+            command,
+            cwd,
+            for_lethality=for_lethality,
+            rule_id=rule_id,
+            skip_control_plane=True,
+        )
+        is not None
+    ):
+        return False
+    # The sed `w` walk (cpp#230) runs inside `_destination_veto_reason` when
+    # `for_lethality` is set, with the same `skip_control_plane`.
+    if _redirect_destination_veto_reason(command, cwd, skip_control_plane=True) is not None:
+        return False
+    return not any(
+        _mv_has_escaping_source(command, seg, cwd)
+        or not _mv_sources_resolve_inside(seg, cwd)
+        for seg in _split_compound_command(command)
+    )
+
+
+_CPP323_DIR_CHANGE_VERBS = frozenset({"cd", "pushd", "popd"})
+
+
+def _segments_are_modelled_or_read_only(command: str, cwd: str) -> bool:
+    """cpp#323: every segment is a write the veto walks model, or one tier1
+    reads as safe, and none changes directory. Heredoc bodies are blanked first
+    (data, never commands). See ``_dest_veto_is_contained_control_plane_only``."""
+    text = _blank_heredoc_bodies(command) if "<<" in command else command
+    for seg in _split_compound_command(text):
+        stripped = seg.strip()
+        if not stripped:
+            continue
+        head = _LEADING_CMD_RE.match(stripped)
+        if head is not None and head.group(1) in _CPP323_DIR_CHANGE_VERBS:
+            return False
+        if _segment_write_kind(stripped) is not None:
+            continue
+        if sed_write_destinations(stripped):
+            continue
+        if not _is_safe_sub_command(stripped, cwd):
+            return False
+    return True
+
+
+def _mv_sources_resolve_inside(seg: str, cwd: str) -> bool:
+    """cpp#323: ``True`` unless ``seg`` is a ``mv`` with a source that does not
+    parse, is rooted at ``$``/``~``, or whose parent directory resolves outside
+    the worktree. Non-``mv`` segments are ``True``. Resolution here only ever
+    WITHHOLDS the cpp#323 benefit."""
+    head = _LEADING_CMD_RE.match(seg)
+    if head is None or head.group(1) != "mv":
+        return True
+    sources = _extract_cp_mv_sources(seg)
+    if not sources:
+        return False
+    for src in sources:
+        if src.startswith(("$", "~")):
+            return False
+        parent = str(Path(src).parent) or "."
+        if not is_within_project(parent, cwd):
+            return False
+    return True
 
 
 def _fire_notify(tool_name: str, detail: str, reason: str) -> None:
@@ -2756,42 +3131,62 @@ def create_permission_handler(
                 # Runs here because it needs the worktree root (`cwd`), which the
                 # string-only policy guard does not carry.
                 #
-                # THE EXCEPTION (cpp#128): this is the one denial class that
-                # keeps an unconditional `interrupt=True`. It does not consult
-                # `_denial_is_terminal`. A destination veto means the pilot tried
-                # to write OUTSIDE its own worktree or into the control plane —
-                # a containment breach, not a refused idiom. There is nothing for
-                # the model to usefully adapt to, and letting the run continue
-                # past one would keep a session alive that has already left its
-                # sandbox in intent. It halts.
+                # THE EXCEPTION (cpp#128, amended by cpp#323): a destination
+                # veto that leaves the worktree is the one denial class this
+                # site keeps terminal on its own authority. A destination
+                # outside the worktree, or one that cannot be PROVEN contained
+                # (`..`, a symlink out, an unresolved `$`/`~` root, an
+                # unparseable operand, a `mv` whose source escapes), means the
+                # pilot tried to leave its sandbox in intent — a containment
+                # breach, not a refused idiom. There is nothing for the model
+                # to adapt to, and it halts.
+                #
+                # cpp#323 (form A, operator decision of 2026-12-01, lethality
+                # only): a veto whose EVERY vetoed destination is contained in
+                # the worktree and lies on the control plane (cpp#42 list) does
+                # not leave the sandbox: it stays REFUSED, with the same cpp#42
+                # message, and the session goes on. Two pilots died here while
+                # copying their own `dispatch-lib.sh` back from
+                # `.pilot-scratch/`. The frontier is decided over all segments
+                # by `_dest_veto_is_contained_control_plane_only`, never on the
+                # text of `dest_veto` (the FIRST reason: the control plane's on
+                # `cp a .claude/x && cp b esc/y`). Nothing new is admitted; the
+                # cpp#42 list and its ratified exceptions are unchanged.
                 if tool_name == "Bash":
                     dest_veto = _destination_veto_reason(
-                        tool_input.get("command", ""), cwd
+                        tool_input.get("command", ""), cwd, rule_id=pd.rule_id
                     )
                     if dest_veto is not None:
-                        # cpp#151 B0: `terminal=True` is a LITERAL here, not a
-                        # `_denial_is_terminal` call — this site's
-                        # `interrupt=True` is unconditional by design (see the
-                        # cpp#128 exception block above), and the log must say
-                        # so for the same reason the code does. On the session
-                        # this arms `terminal_policy_deny`, which VETOES the
-                        # cpp#151 resume for the rest of the run: a containment
-                        # breach is a kill we asked for and must never earn
-                        # another turn, not even via an earlier harmless
-                        # refusal that armed the survivable marker.
+                        # cpp#151 B0: ONE lethality computation, three
+                        # consumers (log, SDK result, session marker). Terminal
+                        # unless BOTH the cpp#323 frontier spares the veto AND
+                        # `_denial_is_terminal` (which ends on the same frontier)
+                        # finds no other lethal cause; a terminal verdict arms
+                        # `terminal_policy_deny`, which VETOES the cpp#151
+                        # resume for the rest of the run. A survivable one arms
+                        # the survivable marker and spends the cpp#151 resume
+                        # budget like every other survivable refusal.
+                        dest_terminal = not _dest_veto_is_contained_control_plane_only(
+                            tool_input.get("command", ""),
+                            cwd,
+                            for_lethality=False,
+                            rule_id=pd.rule_id,
+                        ) or _denial_is_terminal(tool_name, tool_input, cwd)
                         # cpp#262: name the destination-vetoed segment + hash.
                         _disp, _diag = _bash_deny_log_fields(
                             policy, tool_name, tool_input, cwd, detail
                         )
                         log_policy_deny(
-                            tool_name, _disp, pd.rule_id, terminal=True, **_diag
+                            tool_name, _disp, pd.rule_id, terminal=dest_terminal, **_diag
                         )
                         if guardrails is not None:
                             guardrails.note_policy_deny(
-                                f"{tool_name}: {detail}", terminal=True
+                                f"{tool_name}: {detail}", terminal=dest_terminal
                             )
                         return _record_decision(
-                            PermissionResultDeny(message=dest_veto, interrupt=True),
+                            PermissionResultDeny(
+                                message=dest_veto, interrupt=dest_terminal
+                            ),
                             tool_name=tool_name,
                             rule_id=f"{pd.rule_id}:destination-veto",
                             cwd=cwd,
@@ -2844,13 +3239,35 @@ def create_permission_handler(
                 # unconditionally terminal — so this branch cannot affect any
                 # pre-existing deny's message; it only ever fires for the
                 # exact class cpp#201 makes survivable.
+                #
+                # cpp#323: that "unreachable before" no longer holds — a veto
+                # spared by the cpp#323 frontier is non-terminal too. Before
+                # cpp#323 it was terminal and carried `pd.reason`, so it keeps
+                # `pd.reason` (AC1: same reason as today). Hence the extra guard.
                 deny_message = pd.reason
                 if tool_name == "Bash" and not deny_terminal:
                     _cmd = tool_input.get("command")
                     if isinstance(_cmd, str):
                         _veto_reason = _destination_veto_reason(_cmd, cwd)
-                        if _veto_reason is not None:
+                        if _veto_reason is not None and not _is_cpp323_survivable_veto(
+                            _cmd, cwd
+                        ):
                             deny_message = _veto_reason
+                # cpp#317 AC2: a DEFAULT deny of a local gate written in a
+                # refused form names the admitted form. Text only — the
+                # decision and `deny_terminal` are already settled above, an
+                # explicit rule keeps its own message, and the cpp#201 message
+                # keeps precedence.
+                if (
+                    tool_name == "Bash"
+                    and pd.rule_id is None
+                    and deny_message == pd.reason
+                ):
+                    _cmd = tool_input.get("command")
+                    if isinstance(_cmd, str):
+                        _gate_hint = local_gate_deny_hint(_cmd)
+                        if _gate_hint is not None:
+                            deny_message = f"{pd.reason} — {_gate_hint}"
                 # cpp#262: name the refused segment + hash on the deny line.
                 _disp, _diag = _bash_deny_log_fields(
                     policy, tool_name, tool_input, cwd, detail
@@ -3112,7 +3529,9 @@ async def _interactive_fallback(
     systemd, CI) auto-denies with ``interrupt=False`` so the SDK surfaces the
     denial to the LLM as a tool_result rather than aborting the loop. Since
     cpp#128 the Tier 2 policy path shares that default; it reserves
-    ``interrupt=True`` for a destination veto or a tier3-dangerous Bash command
+    ``interrupt=True`` for a destination veto that leaves the worktree or
+    cannot be proven contained (a contained control-plane veto is survivable
+    since cpp#323) or a tier3-dangerous Bash command
     (:func:`_denial_is_terminal`).
 
     Routes ``AskUserQuestion`` to :func:`_interactive_question`; every other
