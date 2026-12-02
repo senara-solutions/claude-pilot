@@ -22,8 +22,11 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Check lockfile
+        run: uv lock --check
+
       - name: Install dependencies
-        run: uv sync --all-extras
+        run: uv sync --all-extras --locked
 
       - name: Lint
         run: uv run ruff check
