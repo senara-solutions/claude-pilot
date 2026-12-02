@@ -1,7 +1,7 @@
 ---
 title: "A refusal and its lethality are two decisions, not one — never fuse them in a permission gate"
 date: 2026-08-30
-last_updated: 2026-08-30
+last_updated: 2026-12-01
 module: claude_pilot.permissions
 component: permission-classifier
 problem_type: design_decision
@@ -61,7 +61,13 @@ do differently". Two classes survive as terminal in claude-pilot:
 
 - **`_destination_veto_reason`** (worktree containment, control-plane denylist —
   cpp#38/cpp#42). The pilot tried to write outside its own sandbox. That is a
-  containment breach in intent, not a refused idiom.
+  containment breach in intent, not a refused idiom. **Amended by cpp#323
+  (2026-12-01):** the control-plane half no longer kills on its own. A veto
+  whose every vetoed destination is contained in the worktree and on the
+  control plane stays refused but is survivable; it does not leave the
+  sandbox. Two pilots died restoring their own `dispatch-lib.sh` from
+  `.pilot-scratch/`. An escaping or unprovable destination stays terminal. See
+  [granting survival needs every segment vouched for](./granting-survival-needs-every-segment-vouched-for.md).
 - **tier3-dangerous Bash** (`is_tier3_dangerous`). Note this is a whole-string
   `re.search`, so a dangerous tail chained onto an allowed prefix
   (`mkdir x && rm -rf /tmp/y`) is still caught and still terminal.
