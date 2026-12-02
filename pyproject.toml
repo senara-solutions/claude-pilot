@@ -7,7 +7,7 @@ requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Senara Solutions" }]
 dependencies = [
-  "claude-agent-sdk==0.2.152",
+  "claude-agent-sdk==0.2.173",
   "pydantic>=2.13.5,<3",
   "pyyaml>=6.0.3,<7",
   "python-dotenv>=1.2.3",
@@ -37,7 +37,7 @@ ipython = [
 dev = [
   "pytest>=9.1.1",
   "pytest-asyncio>=1.4.0",
-  "ruff>=0.16.6",
+  "ruff>=0.17.2",
   "mypy>=2.3.1",
   "types-PyYAML>=6.0.12.20260815",
   "ipython>=9.17.1",  # exercises the [ipython] extra's magics in the test suite
