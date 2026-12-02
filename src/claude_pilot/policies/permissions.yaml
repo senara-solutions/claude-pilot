@@ -318,6 +318,68 @@ rules:
     decision: allow
     reason: "git show <ref>:<path> > <relative-path> -- source is ANY git-ref-shaped token (SHA, HEAD, FETCH_HEAD, ORIG_HEAD, branch/tag, origin/main, ...; cpp#166 widened from hex-only); NOT immutable -- mutability was never the safety boundary (cpp#43); safety rests entirely on the literal redirect target (no absolute / ~ / .. / shell-expansion) plus the control-plane denylist (cpp#42), never on source-immutability; permissions.py _bash_allow_is_chain_safe honors this rule_id as a sanctioned redirect (cpp#35)"
 
+  # Extraction de plage pour la scission de mika#3178 (cpp#325, décision D1(a)
+  # du corps de mika#3178, 2026-11-27). SEUL CONSOMMATEUR : mika#3178, qui
+  # déplace mot pour mot les blocs de l'agrégat
+  # `skills/bundled/_shared/test-dispatch-lib.sh` vers des suites autonomes
+  # sous `skills/bundled/_shared/tests/`. CONDITION DE RETRAIT : la règle se
+  # retire quand senara-solutions/mika#3178 est fermée ; le retrait est suivi
+  # par un ticket dormant de claude-pilot ouvert avec la PR de cpp#325.
+  #
+  # Forme admise, et rien d'autre, seule sur sa ligne :
+  #   sed -n '<N>,<M>p' <agrégat> > <tests>/test_dispatch_lib_<nom>.sh
+  #   sed -n '<N>,<M>p' <agrégat> >> <tests>/test_dispatch_lib_<nom>.sh
+  # * séparateurs en espaces littéraux (` +`), jamais `\s` : `\s` admettrait un
+  #   saut de ligne, donc une seconde commande ;
+  # * script sed exactement `'<N>,<M>p'`, deux entiers décimaux : ni `w`, ni
+  #   `e`, ni `r`, ni `s///w`, ni `$`, ni adresse regex ; option `-n` seule ;
+  # * source : le chemin littéral de l'agrégat, relatif au worktree ;
+  # * cible : chemin littéral relatif, nom `test_dispatch_lib_[a-z0-9_]+\.sh`
+  #   dans `tests/` même (pas de sous-répertoire), sans guillemet, `..`, `~`
+  #   ni `$`.
+  # L'ancre `^…$` porte la charge, comme pour `bash-git-show-redirect`.
+  # `_bash_allow_is_chain_safe` honore ce rule_id APRÈS les vetos de
+  # substitution, heredoc, here-string et `&` (couplage par rule_id, échec
+  # fermé). La cible est en plus revalidée au point d'admission par
+  # `_destination_veto_reason` (write-kind `bash-redirect` : confinement au
+  # worktree sensible aux liens symboliques, plan de contrôle). La cible est
+  # sur le plan de contrôle (`skills/bundled/`, cpp#42) : elle n'y passe que
+  # par l'exception unique tenue dans permissions.py
+  # (`_CPP325_RANGE_EXTRACT_TARGET_RE`), couplée à ce rule_id. Ce fichier ne la
+  # porte pas : renommer ou retirer cette règle fait tomber l'exception.
+  # `sed -i` reste refusé, y compris sur l'agrégat.
+  - id: bash-sed-range-extract-3178
+    tool: Bash
+    pattern: '^sed +-n +''[0-9]+,[0-9]+p'' +skills/bundled/_shared/test-dispatch-lib\.sh +>>? *skills/bundled/_shared/tests/test_dispatch_lib_[a-z0-9_]+\.sh *$'
+    decision: allow
+    reason: "sed -n '<N>,<M>p' de l'agrégat skills/bundled/_shared/test-dispatch-lib.sh vers skills/bundled/_shared/tests/test_dispatch_lib_<nom>.sh (> ou >>) -- seul consommateur : senara-solutions/mika#3178 (scission mot pour mot, D1(a)) ; à retirer quand mika#3178 est fermée (ticket dormant de claude-pilot) ; cible revalidée par _destination_veto_reason ; permissions.py _bash_allow_is_chain_safe honore ce rule_id (cpp#325)"
+
+  # Règle sœur de la précédente (cpp#328, élargissement borné de cpp#325,
+  # décision du 2026-11-27). SEUL CONSOMMATEUR : mika#3178, dont la porte de
+  # groom range ses helpers partagés entre familles dans une bibliothèque de
+  # fixtures (vol 2, PR mika#3186). CONDITION DE RETRAIT : se retire avec
+  # `bash-sed-range-extract-3178`, quand senara-solutions/mika#3178 est
+  # fermée, dans le ticket dormant claude-pilot#326.
+  #
+  # Forme admise, et rien d'autre, seule sur sa ligne, en AJOUT SEULEMENT :
+  #   sed -n '<N>,<M>p' <agrégat> >> <tests>/lib-dispatch-lib-<nom>-fixtures.sh
+  # * `>>` littéral, jamais `>` : une bibliothèque commence par un en-tête
+  #   écrit par Write, et `>` écraserait une bibliothèque existante ;
+  # * le suffixe `-fixtures` exclut l'ossature `lib-dispatch-lib-suite.sh` et
+  #   la bibliothèque `lib-mika-bin.sh` ;
+  # * tout le reste est celui de `bash-sed-range-extract-3178` : espaces
+  #   littéraux seulement, script exactement `'<N>,<M>p'`, option `-n` seule,
+  #   source littérale de l'agrégat, cible relative sans guillemet, `..`, `~`
+  #   ni `$` (`.` n'est pas dans la classe du nom).
+  # La cible est sur le plan de contrôle (cpp#42) : elle n'y passe que par
+  # l'entrée appariée `_CPP328_FIXTURES_*` de l'exception tenue dans
+  # permissions.py, couplée à ce rule_id. Ce fichier ne la porte pas.
+  - id: bash-sed-range-extract-3178-fixtures
+    tool: Bash
+    pattern: '^sed +-n +''[0-9]+,[0-9]+p'' +skills/bundled/_shared/test-dispatch-lib\.sh +>> *skills/bundled/_shared/tests/lib-dispatch-lib-[a-z0-9_-]+-fixtures\.sh *$'
+    decision: allow
+    reason: "sed -n '<N>,<M>p' de l'agrégat skills/bundled/_shared/test-dispatch-lib.sh vers skills/bundled/_shared/tests/lib-dispatch-lib-<nom>-fixtures.sh, en >> seulement (> refusé) -- seul consommateur : senara-solutions/mika#3178 ; se retire avec bash-sed-range-extract-3178 quand mika#3178 est fermée (claude-pilot#326) ; exception au plan de contrôle cpp#42 tenue dans permissions.py ; élargissement borné de cpp#325 (cpp#328)"
+
   # The subcommand must be a whole word. The forms each one is admitted in
   # (reads only: no write, no program run, no local ref, config or worktree
   # change) are a closed list in `tier1.git_read_overreaches`, which
@@ -396,6 +458,73 @@ rules:
     pattern: "gh\\s+issue\\s+create"
     decision: deny
     reason: "gh issue create is handled by mika-issue skill -- direct CLI use denied"
+
+  # ---- GitHub CLI writes a pilot may and may not make (mika#3030) ----
+  # Until mika#3030 the worktree carried the operator's settings allowlist
+  # (`gh pr:*`, `gh issue:*`, `gh repo:*`), which Claude Code applies BEFORE
+  # can_use_tool, so none of these rules was ever consulted for gh. With that
+  # allowlist gone they decide. A pilot touches its own PR only, and only
+  # through the PR of the current branch: no positional selector (number,
+  # URL, branch), no --repo. The two allows come first because the denies are
+  # unanchored, like gh-issue-create-deny. Command substitution and chained
+  # tails stay refused by `_bash_allow_is_chain_safe`, as for every allow.
+  #
+  # `gh pr edit`: a closed set of flags, each consuming exactly ONE value, so a
+  # stray selector has no slot and the rule does not match. Values are a
+  # double-quoted string with no bare `$` or backtick (a backslash pair such as
+  # \` or \$ is consumed whole, as bash reads it: it is literal, never an
+  # expansion, so `"\\$(id)"` still fails on its bare `$`), a single-quoted
+  # string, or a bare word with no shell metacharacter and no leading `~`.
+  # --body-file/-F is narrower: its file is published in the PR body, so it
+  # is `-` (stdin) or a bare relative path or `/tmp/` path, with no `..` and
+  # no `~`. Left out on purpose: --repo/-R (another repository),
+  # --base/-B (retargets the PR), assignees, projects and milestones (not
+  # development work).
+
+  - id: bash-gh-pr-edit-own-branch
+    tool: Bash
+    pattern: '^gh\s+pr\s+edit(?:\s+(?:(?:--title|-t|--body|-b|--add-label|--remove-label|--add-reviewer)(?:=|\s+)(?:"(?:[^"\\$`]|\\.)*"|''[^'']*''|[^\s"''\\$`;&|<>()~][^\s"''\\$`;&|<>()]*)|(?:--body-file|-F)(?:=|\s+)(?:-|(?!\S*\.\.)(?:/tmp/)?\.?\w[\w./-]*)))+(?:\s+2>&1)?(?=\s*(?:$|[|;&]))'
+    decision: allow
+    reason: "gh pr edit on the current branch's PR only: no selector, no --repo/--base, closed flag set (mika#3030)"
+
+  # `gh pr create` has no policy rule: Tier 1 admits it in a closed form that
+  # confines its --body-file the same way (`_GH_PR_CREATE_RE`, tier1.py), and
+  # refuses the rest, which falls to the default deny here.
+  #
+  # The `gh pr edit` rule ends on an operator lookahead rather than `$`: the
+  # whole command must match before `_bash_allow_is_chain_safe` checks each
+  # segment, and the pipeline pipes gh into `tail`. Every flag is consumed up
+  # to that operator, so a stray argument still has no slot; an optional
+  # `2>&1` (fd duplication, not a write) is the only redirect admitted.
+
+  # `gh pr ready`: only `--undo`, which puts the branch's own PR back in draft.
+  # Taking a PR OUT of draft is never a pilot's decision: a draft may be a hold
+  # placed on purpose before merge, and the engine can merge a green PR within
+  # ~90 s of it leaving draft (mika draft contract, mika#1613/#1682/#2624).
+
+  - id: bash-gh-pr-ready-undo-own-branch
+    tool: Bash
+    pattern: "^gh\\s+pr\\s+ready\\s+--undo\\s*$"
+    decision: allow
+    reason: "gh pr ready --undo on the current branch's PR: back to draft, the safe direction (mika#3030)"
+
+  - id: gh-pr-ready-deny
+    tool: Bash
+    pattern: "gh\\s+pr\\s+ready\\b"
+    decision: deny
+    reason: "taking a PR out of draft lifts a possible hold -- operator-only (mika draft contract, mika#3030)"
+
+  - id: gh-issue-edit-deny
+    tool: Bash
+    pattern: "gh\\s+issue\\s+edit\\b"
+    decision: deny
+    reason: "a pilot works on its branch and PR, never edits the ticket; a label can start an engine flight (mika#3030)"
+
+  - id: gh-issue-comment-deny
+    tool: Bash
+    pattern: "gh\\s+issue\\s+comment\\b"
+    decision: deny
+    reason: "a ticket comment is a public write that wakes the engine -- operator-only (mika#3030)"
 
   # ---- Skill tool -- non-platform agent escalation ----
 
